@@ -8,6 +8,9 @@
 
 #include "virtual_sink.hpp"
 
+#include "ramkolfx/denormals.hpp"
+
+#include <algorithm>
 #include <cstdio>
 
 #include <pipewire/pipewire.h>
@@ -115,6 +118,8 @@ bool VirtualSink::Start()
 
 void VirtualSink::HandleProcess()
 {
+    EnableFlushDenormalsOnThisThread(); // the whole DSP chain runs inside this callback
+
     pw_buffer* PwBuffer = pw_stream_dequeue_buffer(Stream);
     if (!PwBuffer)
     {
@@ -125,11 +130,17 @@ void VirtualSink::HandleProcess()
     const uint8* Data = static_cast<const uint8*>(Buf->datas[0].data);
     if (Data && Buf->datas[0].chunk)
     {
+        // The valid samples are [offset, offset + size) of the mapped
+        // buffer, not necessarily starting at its first byte; clamp so a
+        // bad chunk can't read past what the buffer maps.
+        const uint32 MaxSize = Buf->datas[0].maxsize;
+        const uint32 Offset = std::min(Buf->datas[0].chunk->offset, MaxSize);
+        const uint32 Size = std::min(Buf->datas[0].chunk->size, MaxSize - Offset);
         const uint32 Stride = sizeof(float) * Channels;
-        const uint32 Frames = Buf->datas[0].chunk->size / Stride;
+        const uint32 Frames = Size / Stride;
         if (Callback && Frames > 0)
         {
-            Callback(reinterpret_cast<const float*>(Data), Frames);
+            Callback(reinterpret_cast<const float*>(Data + Offset), Frames);
         }
     }
 

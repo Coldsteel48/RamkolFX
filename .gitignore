@@ -6,3 +6,4 @@ compile_commands.json
 .cache/
 imgui.ini
 __pycache__/
+data/models/audio_classifier_accurate.onnx

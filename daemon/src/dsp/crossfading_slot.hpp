@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -29,39 +30,87 @@ namespace ramkolfx
 // Thread model: Publish()/CollectGarbage() are not realtime-safe (they
 // build/free T instances) and are meant to be called from a control
 // thread. Process() is realtime-safe: no allocation, no blocking, no
-// deallocation - it only ever touches Pending/Trash via atomics.
+// deallocation in the normal case - it only touches the slot pointers
+// through lock-free atomics on plain pointers (std::atomic<shared_ptr> is
+// not lock-free in libstdc++ or libc++, so it isn't used here).
+//
+// Ownership: the slot owns every T it holds as a raw pointer. Live and
+// FadingOut belong to the audio thread, Pending to whoever published it
+// until the audio thread takes it, and Trash to the audio thread until a
+// control thread moves an entry to the Graveyard.
 //
 // Overlapping Publish() calls don't need to be rejected: if a second one
 // lands before Process() has consumed the first, the second simply wins
 // (last store before Process() reads it); the first T is dropped on
 // whichever control thread called Publish() the second time, never on the
 // audio thread.
+//
+// If T has `void InheritState(const T& Previous)`, Process() calls it on
+// the incoming instance at the moment of the swap (audio thread, before
+// the new instance becomes visible), so filters with feedback state keep
+// their history instead of starting cold. It must be realtime-safe.
 template <typename T>
 class CrossfadingSlot
 {
 public:
-    CrossfadingSlot(std::shared_ptr<T> Initial, uint32 InCrossfadeFrames, uint32 InChannelsPerFrame)
-        : Live(std::move(Initial)), CrossfadeFrames(InCrossfadeFrames), ChannelsPerFrame(InChannelsPerFrame)
+    CrossfadingSlot(std::unique_ptr<T> Initial, uint32 InCrossfadeFrames, uint32 InChannelsPerFrame)
+        : Live(Initial.release()), CrossfadeFrames(InCrossfadeFrames), ChannelsPerFrame(InChannelsPerFrame)
     {
         ScratchOld.assign(static_cast<size_t>(MaxProcessFrames) * ChannelsPerFrame, 0.0f);
         ScratchNew.assign(static_cast<size_t>(MaxProcessFrames) * ChannelsPerFrame, 0.0f);
     }
 
-    // Not realtime-safe. Publishes a newly-built T for Process() to
-    // crossfade into on its next call.
-    void Publish(std::shared_ptr<T> NewValue)
+    ~CrossfadingSlot()
     {
-        Pending.store(std::move(NewValue), std::memory_order_release);
+        // No other thread can be using the slot any more.
+        delete Live.load(std::memory_order_relaxed);
+        delete FadingOut;
+        delete Pending.load(std::memory_order_relaxed);
+        for (std::atomic<T*>& Slot : Trash)
+        {
+            delete Slot.load(std::memory_order_relaxed);
+        }
     }
 
-    // Not realtime-safe (may deallocate). Drops whatever a completed
-    // crossfade faded out of. Safe to call frequently; a no-op when
-    // there's nothing to collect.
+    CrossfadingSlot(const CrossfadingSlot&) = delete;
+    CrossfadingSlot& operator=(const CrossfadingSlot&) = delete;
+
+    // Not realtime-safe. Publishes a newly-built T for Process() to
+    // crossfade into on its next call.
+    void Publish(std::unique_ptr<T> NewValue)
+    {
+        // A value Process() hasn't taken yet is replaced; dropping it here
+        // (control thread) is what keeps the audio thread free of frees.
+        std::unique_ptr<T> Replaced(Pending.exchange(NewValue.release(), std::memory_order_acq_rel));
+    }
+
+    // Not realtime-safe (may deallocate). Drops whatever completed
+    // crossfades faded out of. Safe to call frequently, from any control
+    // thread; a no-op when there's nothing to collect or another thread is
+    // already collecting.
     void CollectGarbage()
     {
-        for (auto& Slot : Trash)
+        std::unique_lock<std::mutex> Lock(GraveyardMutex, std::try_to_lock);
+        if (!Lock.owns_lock())
         {
-            Slot.store(nullptr, std::memory_order_acq_rel);
+            return;
+        }
+        // First take the entries out of the audio thread's reach...
+        for (std::atomic<T*>& Slot : Trash)
+        {
+            if (T* Retired = Slot.exchange(nullptr, std::memory_order_acq_rel))
+            {
+                Graveyard.emplace_back(Retired);
+            }
+        }
+        // ...and only then check for readers. A ForwardToLive() call that
+        // could still hold a retired instance had to start (Readers > 0)
+        // before the instance was swapped out, hence before the check; one
+        // that starts later only ever sees the newer Live. While one is
+        // running, the entries just wait for the next call.
+        if (Readers.load(std::memory_order_seq_cst) == 0)
+        {
+            Graveyard.clear();
         }
     }
 
@@ -78,33 +127,51 @@ public:
             Frames = MaxProcessFrames; // defensive; callers already clamp to this bound
         }
 
-        if (FadeFramesRemaining == 0)
+        // A swap is only started while a Trash slot is free to take the
+        // outgoing instance afterwards: only this thread fills Trash, so a
+        // slot that's free now is still free when the swap finishes, and
+        // Retire() never has to free anything itself. If control threads
+        // stopped collecting, the swap just waits - the old instance keeps
+        // playing - rather than freeing on the audio thread, which would
+        // also race a running ForwardToLive().
+        if (FadeFramesRemaining == 0 && HasFreeTrashSlot())
         {
-            if (auto NewValue = Pending.exchange(nullptr, std::memory_order_acq_rel))
+            if (T* NewValue = Pending.exchange(nullptr, std::memory_order_acq_rel))
             {
                 // Relaxed: Live is only ever written from this thread (the
                 // audio thread) - no cross-thread synchronization is
                 // needed for this thread to see its own prior writes.
-                FadingOut = Live.load(std::memory_order_relaxed);
-                // Release: pairs with ForwardToLive's acquire-load, so a
-                // control thread calling ForwardToLive concurrently always
-                // sees a fully-constructed T, never a partial one.
-                Live.store(std::move(NewValue), std::memory_order_release);
-                FadeFramesRemaining = CrossfadeFrames;
+                T* Old = Live.load(std::memory_order_relaxed);
+                if constexpr (requires(T& Incoming, const T& Outgoing) { Incoming.InheritState(Outgoing); })
+                {
+                    NewValue->InheritState(*Old);
+                }
+                // Seq-cst: pairs with ForwardToLive's seq-cst load (see
+                // CollectGarbage for the argument).
+                Live.store(NewValue, std::memory_order_seq_cst);
+                if (CrossfadeFrames == 0)
+                {
+                    Retire(Old);
+                }
+                else
+                {
+                    FadingOut = Old;
+                    FadeFramesRemaining = CrossfadeFrames;
+                }
             }
         }
 
-        const std::shared_ptr<T> LiveCopy = Live.load(std::memory_order_relaxed);
+        T& LiveRef = *Live.load(std::memory_order_relaxed);
 
         if (FadeFramesRemaining == 0)
         {
             // Common case: no crossfade in flight, single render, no
             // scratch mixing overhead.
-            RunOne(*LiveCopy, Output, Frames);
+            RunOne(LiveRef, Output, Frames);
             return;
         }
 
-        RunOne(*LiveCopy, ScratchNew.data(), Frames);
+        RunOne(LiveRef, ScratchNew.data(), Frames);
         RunOne(*FadingOut, ScratchOld.data(), Frames);
 
         for (uint32 FrameIndex = 0; FrameIndex < Frames; ++FrameIndex)
@@ -129,54 +196,93 @@ public:
 
         if (FadeFramesRemaining == 0)
         {
-            // Hand the faded-out instance off for the control thread to
-            // actually drop (see CollectGarbage) - shared_ptr's refcount
-            // reaching zero here would deallocate right on the audio
-            // thread otherwise. Two slots rather than one: if a second
-            // crossfade completes before CollectGarbage() has drained the
-            // first, the second still lands in an empty slot instead of
-            // forcing an overwrite that would deallocate the first slot's
-            // contents right here.
-            Trash[TrashSlot].store(std::move(FadingOut), std::memory_order_release);
-            TrashSlot = (TrashSlot + 1) % static_cast<uint32>(Trash.size());
+            Retire(FadingOut);
+            FadingOut = nullptr;
         }
     }
 
     // Forwards Fn(T&) to the current live instance, callable from any
-    // thread, concurrently with Process() running on the audio thread -
-    // Live is atomic specifically so this is safe. Fn must only perform
-    // further atomic-based operations that are themselves safe to run
-    // concurrently with Process() (e.g. another nested
-    // CrossfadingSlot::Publish() inside T) - never plain field mutation.
-    // Used for pass-through control operations, e.g. HrtfDeck forwarding
-    // "rebuild one voice" into whichever BinauralStage is currently live
-    // without exposing Live directly. The shared_ptr copy taken here keeps
-    // that instance alive for Fn's duration even if Process() swaps Live
-    // to something new concurrently.
+    // thread, concurrently with Process() running on the audio thread.
+    // Fn must only perform further atomic-based operations that are
+    // themselves safe to run concurrently with Process() (e.g. another
+    // nested CrossfadingSlot::Publish() inside T) - never plain field
+    // mutation. Used for pass-through control operations, e.g. HrtfDeck
+    // forwarding "rebuild one voice" into whichever BinauralStage is
+    // currently live without exposing Live directly. The instance stays
+    // alive for Fn's duration even if Process() swaps Live to something
+    // new concurrently: CollectGarbage() won't free anything while a
+    // forward is running.
     template <typename Fn>
     void ForwardToLive(Fn&& RunFn)
     {
-        const std::shared_ptr<T> LiveCopy = Live.load(std::memory_order_acquire);
-        RunFn(*LiveCopy);
+        struct ReaderGuard
+        {
+            explicit ReaderGuard(std::atomic<uint32>& InReaders) : Readers(InReaders)
+            {
+                Readers.fetch_add(1, std::memory_order_seq_cst);
+            }
+            ~ReaderGuard()
+            {
+                Readers.fetch_sub(1, std::memory_order_seq_cst);
+            }
+            std::atomic<uint32>& Readers;
+        } Guard(Readers);
+
+        T* LiveInstance = Live.load(std::memory_order_seq_cst);
+        RunFn(*LiveInstance);
     }
 
 private:
-    // Atomic (not a plain shared_ptr) specifically so ForwardToLive can
-    // safely read it from a control thread while Process() reassigns it
-    // concurrently on the audio thread - its load()/store() are cheap
-    // enough at "once per block, plus occasional ForwardToLive calls"
-    // frequency. FadingOut, unlike Live, is never touched cross-thread
-    // (ForwardToLive only ever reaches the current live instance), so it
-    // stays a plain, cheaper shared_ptr.
-    std::atomic<std::shared_ptr<T>> Live;
-    std::shared_ptr<T> FadingOut; // RT-thread-owned
+    bool HasFreeTrashSlot() const
+    {
+        for (const std::atomic<T*>& Slot : Trash)
+        {
+            if (Slot.load(std::memory_order_acquire) == nullptr)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Hands an instance the audio thread is done with to a control thread
+    // (see CollectGarbage). Several slots rather than one so that a few
+    // crossfades completing between two collections still land in empty
+    // slots. Process() only starts a swap while HasFreeTrashSlot(), so a
+    // slot is always found here.
+    void Retire(T* Old)
+    {
+        for (size_t Offset = 0; Offset < Trash.size(); ++Offset)
+        {
+            const size_t Index = (TrashSlot + Offset) % Trash.size();
+            T* Expected = nullptr;
+            if (Trash[Index].compare_exchange_strong(Expected, Old, std::memory_order_acq_rel))
+            {
+                TrashSlot = (Index + 1) % Trash.size();
+                return;
+            }
+        }
+        // Unreachable (see above). Leaking is the safe failure: freeing here
+        // could race a ForwardToLive() still using the instance.
+    }
+
+    static constexpr size_t TrashSlotCount = 8;
+
+    std::atomic<T*> Live;
+    T* FadingOut = nullptr; // RT-thread-owned
     uint32 FadeFramesRemaining = 0;
-    uint32 TrashSlot = 0;
+    size_t TrashSlot = 0;
     const uint32 CrossfadeFrames;
     const uint32 ChannelsPerFrame;
 
-    std::atomic<std::shared_ptr<T>> Pending{nullptr};
-    std::array<std::atomic<std::shared_ptr<T>>, 2> Trash{};
+    std::atomic<T*> Pending{nullptr};
+    std::array<std::atomic<T*>, TrashSlotCount> Trash{};
+
+    // Control-thread side: instances taken out of Trash that may still be
+    // seen by a running ForwardToLive().
+    std::mutex GraveyardMutex;
+    std::vector<std::unique_ptr<T>> Graveyard;
+    std::atomic<uint32> Readers{0};
 
     std::vector<float> ScratchOld;
     std::vector<float> ScratchNew;

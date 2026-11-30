@@ -21,6 +21,31 @@
 namespace ramkolfx
 {
 
+namespace
+{
+// send() until everything is out, retrying on EINTR and short writes: a
+// large response can exceed the socket buffer, and a truncated one would
+// leave the client parsing garbage. False if the connection is gone.
+bool SendAll(int Fd, const uint8* Data, size_t Size)
+{
+    size_t Sent = 0;
+    while (Sent < Size)
+    {
+        const ssize_t Result = send(Fd, Data + Sent, Size - Sent, MSG_NOSIGNAL);
+        if (Result < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            return false;
+        }
+        Sent += static_cast<size_t>(Result);
+    }
+    return true;
+}
+} // namespace
+
 ControlServer::ControlServer(std::string InSocketPath) : SocketPath(std::move(InSocketPath))
 {
 }
@@ -37,6 +62,13 @@ void ControlServer::SetCommandHandler(CommandHandler InHandler)
 
 bool ControlServer::Start()
 {
+    if (SocketPath.empty())
+    {
+        // DefaultControlSocketPath() refused an unsafe directory. Binding
+        // an empty path would land in the abstract socket namespace.
+        fprintf(stderr, "[ramkolfxd] no safe control socket path\n");
+        return false;
+    }
     ListenFd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (ListenFd < 0)
     {
@@ -259,7 +291,11 @@ void ControlServer::HandleClient(Client& InClient)
                 Response = EncodeErrorResponse("no command handler registered");
             }
 
-            send(ClientFd, Response.data(), Response.size(), MSG_NOSIGNAL);
+            if (!SendAll(ClientFd, Response.data(), Response.size()))
+            {
+                InClient.bDone.store(true, std::memory_order_release);
+                return; // client went away mid-response
+            }
             Buffer.erase(Buffer.begin(), Buffer.begin() + static_cast<std::ptrdiff_t>(Total));
         }
     }

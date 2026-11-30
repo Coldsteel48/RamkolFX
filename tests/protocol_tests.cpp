@@ -20,7 +20,7 @@ using namespace ramkolfx;
 
 namespace
 {
-// Wire size of Status's contest block (the last one).
+// Wire size of Status's contest block.
 size_t ContestBytes(const Status& In = {})
 {
     size_t Bytes = 2 + In.ContestWinnerApp.size() + 1 + 2;
@@ -29,6 +29,15 @@ size_t ContestBytes(const Status& In = {})
         Bytes += 2 + App.size();
     }
     return Bytes;
+}
+
+// Wire size of Status's model block (the last one).
+constexpr size_t ModelBytes = 3;
+
+// From the start of the contest block to the end of the message.
+size_t FromContestBytes(const Status& In = {})
+{
+    return ContestBytes(In) + ModelBytes;
 }
 } // namespace
 
@@ -94,13 +103,13 @@ TEST(StatusRoundTrip)
     CHECK(Out->PresetSourceApp == "Firefox");
     CHECK(Out->bHasAutoDetect && Out->AutoDetect == AutoDetectAvailability::Ok && !Out->bAutoDetectActive);
 
-    // Cutting into the contest block is malformed; dropping all of it, or
-    // the priority byte too, is an older daemon; cutting into the timing
-    // block is malformed again.
+    // Cutting into the model block is malformed; dropping it and the
+    // contest block, or the priority byte too, is an older daemon; cutting
+    // into the timing block is malformed again.
     CHECK(!DecodeStatusResponse(Payload(Message), PayloadLength(Message) - 1));
-    CHECK(DecodeStatusResponse(Payload(Message), PayloadLength(Message) - ContestBytes()));
-    CHECK(DecodeStatusResponse(Payload(Message), PayloadLength(Message) - ContestBytes() - 1));
-    CHECK(!DecodeStatusResponse(Payload(Message), PayloadLength(Message) - ContestBytes() - 2));
+    CHECK(DecodeStatusResponse(Payload(Message), PayloadLength(Message) - FromContestBytes()));
+    CHECK(DecodeStatusResponse(Payload(Message), PayloadLength(Message) - FromContestBytes() - 1));
+    CHECK(!DecodeStatusResponse(Payload(Message), PayloadLength(Message) - FromContestBytes() - 2));
 }
 
 TEST(StatusAutoDetectFields)
@@ -129,7 +138,7 @@ TEST(StatusAutoDetectFields)
     // A daemon from before the timing settings: Auto-detect, no timing.
     const auto NoTiming =
         DecodeStatusResponse(Payload(Message),
-                             static_cast<uint16>(PayloadLength(Message) - AutoDetectTimingWireSize - 1 - ContestBytes()));
+                             static_cast<uint16>(PayloadLength(Message) - AutoDetectTimingWireSize - 1 - FromContestBytes()));
     REQUIRE(NoTiming);
     CHECK(NoTiming->bHasAutoDetect && NoTiming->DetectedTableRevision == 7);
     CHECK(!NoTiming->bHasAutoDetectTiming && NoTiming->DetectTiming == AutoDetectTiming{});
@@ -137,7 +146,7 @@ TEST(StatusAutoDetectFields)
 
     // An older daemon's Status stops right after PresetSourceApp: still
     // decodes, with the defaults.
-    const size_t AutoDetectBytes = 7 + 2 + In.InferenceDeviceLabel.size() + 4 + AutoDetectTimingWireSize + 1 + ContestBytes();
+    const size_t AutoDetectBytes = 7 + 2 + In.InferenceDeviceLabel.size() + 4 + AutoDetectTimingWireSize + 1 + FromContestBytes();
     const auto Old = DecodeStatusResponse(Payload(Message), static_cast<uint16>(PayloadLength(Message) - AutoDetectBytes));
     REQUIRE(Old);
     CHECK(Old->PresetSource == EqPresetSource::Device && !Old->bAutoDetectActive && !Old->bHasAutoDetect);
@@ -166,14 +175,14 @@ TEST(StatusCarriesPlaybackPriority)
     CHECK(Out->bHasPlaybackPriority && Out->Priority == PlaybackPriority::Latest);
 
     // A daemon from before the priority: timing, no priority.
-    Out = DecodeStatusResponse(Payload(Message), static_cast<uint16>(PayloadLength(Message) - 1 - ContestBytes()));
+    Out = DecodeStatusResponse(Payload(Message), static_cast<uint16>(PayloadLength(Message) - 1 - FromContestBytes()));
     REQUIRE(Out);
     CHECK(Out->bHasAutoDetectTiming && !Out->bHasPlaybackPriority);
     CHECK(Out->Priority == PlaybackPriority::GameFirst);
 
     // A newer daemon's value this build doesn't know: kept as sent, so the
     // GUI can tell it apart from Game first.
-    Message[Message.size() - 1 - ContestBytes()] = static_cast<uint8>(PlaybackPriority::Count);
+    Message[Message.size() - 1 - FromContestBytes()] = static_cast<uint8>(PlaybackPriority::Count);
     Out = DecodeStatusResponse(Payload(Message), PayloadLength(Message));
     REQUIRE(Out);
     CHECK(Out->bHasPlaybackPriority && Out->Priority == PlaybackPriority::Count);
@@ -192,15 +201,67 @@ TEST(StatusCarriesTheContest)
     CHECK(Out->bHasContest && Out->ContestWinnerApp == "Game.exe" && Out->bContestWinnerIsGame);
     CHECK(Out->WaitingApps == In.WaitingApps);
 
-    // A daemon from before it: no contest. Cut inside it: malformed.
+    // A daemon from before the model block: the contest, no model.
+    const auto NoModelLength = static_cast<uint16>(PayloadLength(Message) - ModelBytes);
+    Out = DecodeStatusResponse(Payload(Message), NoModelLength);
+    REQUIRE(Out);
+    CHECK(Out->bHasContest && !Out->bHasAutoDetectModel);
+
+    // A daemon from before the contest: no contest. Cut inside it: malformed.
     const size_t Block = ContestBytes(In);
-    Out = DecodeStatusResponse(Payload(Message), static_cast<uint16>(PayloadLength(Message) - Block));
+    Out = DecodeStatusResponse(Payload(Message), static_cast<uint16>(NoModelLength - Block));
     REQUIRE(Out);
     CHECK(!Out->bHasContest && Out->WaitingApps.empty() && Out->bHasPlaybackPriority);
     for (size_t Cut = 1; Cut < Block; ++Cut)
     {
+        CHECK(!DecodeStatusResponse(Payload(Message), static_cast<uint16>(NoModelLength - Cut)));
+    }
+}
+
+TEST(StatusCarriesTheModel)
+{
+    Status In;
+    In.ChosenModel = AutoDetectModel::Accurate;
+    In.RunningModel = AutoDetectModel::Balanced;
+    In.AutoDetectModelsInstalled =
+        AutoDetectModelBit(AutoDetectModel::Fast) | AutoDetectModelBit(AutoDetectModel::Balanced);
+    auto Message = EncodeStatusResponse(In);
+    auto Out = DecodeStatusResponse(Payload(Message), PayloadLength(Message));
+    REQUIRE(Out);
+    CHECK(Out->bHasAutoDetectModel && Out->ChosenModel == AutoDetectModel::Accurate);
+    CHECK(Out->RunningModel == AutoDetectModel::Balanced);
+    CHECK(Out->AutoDetectModelsInstalled == 0b011);
+
+    // Cut inside it: malformed.
+    for (size_t Cut = 1; Cut < ModelBytes; ++Cut)
+    {
         CHECK(!DecodeStatusResponse(Payload(Message), static_cast<uint16>(PayloadLength(Message) - Cut)));
     }
+
+    // A newer daemon's model this build doesn't know: kept as sent.
+    Message[Message.size() - ModelBytes] = static_cast<uint8>(AutoDetectModel::Count);
+    Out = DecodeStatusResponse(Payload(Message), PayloadLength(Message));
+    REQUIRE(Out);
+    CHECK(Out->ChosenModel == AutoDetectModel::Count && AutoDetectModelLabel(Out->ChosenModel) == nullptr);
+}
+
+TEST(SetAutoDetectModelRoundTrip)
+{
+    auto Message = EncodeSetAutoDetectModelRequest(AutoDetectModel::Balanced);
+    auto Command = DecodeCommand(Opcode::SetAutoDetectModel, Payload(Message), PayloadLength(Message));
+    REQUIRE(Command);
+    CHECK(Command->ModelValue == AutoDetectModel::Balanced);
+    CHECK(!DecodeCommand(Opcode::SetAutoDetectModel, Payload(Message), 0));
+    Message = EncodeSetAutoDetectModelRequest(AutoDetectModel::Count);
+    CHECK(!DecodeCommand(Opcode::SetAutoDetectModel, Payload(Message), PayloadLength(Message)));
+
+    for (size_t i = 0; i < static_cast<size_t>(AutoDetectModel::Count); ++i)
+    {
+        const auto Model = static_cast<AutoDetectModel>(i);
+        CHECK(AutoDetectModelFromKey(AutoDetectModelKey(Model)) == Model);
+        CHECK(AutoDetectModelLabel(Model) != nullptr);
+    }
+    CHECK(!AutoDetectModelFromKey("huge"));
 }
 
 TEST(SetPlaybackPriorityRoundTrip)

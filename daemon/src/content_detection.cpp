@@ -508,6 +508,28 @@ int64_t InferenceScheduler::PercentileUs(float Fraction) const
     return Sorted[Index];
 }
 
+std::optional<AutoDetectModel> PickDetectModel(AutoDetectModel Chosen, AutoDetectModel Ceiling, uint8_t Installed)
+{
+    constexpr int Count = static_cast<int>(AutoDetectModel::Count);
+    const int Top = std::min(static_cast<int>(Ceiling), Count - 1);
+    const int Limit = std::min(static_cast<int>(Chosen), Top);
+    for (int i = Limit; i >= 0; --i)
+    {
+        if (Installed & AutoDetectModelBit(static_cast<AutoDetectModel>(i)))
+        {
+            return static_cast<AutoDetectModel>(i);
+        }
+    }
+    for (int i = Limit + 1; i <= Top; ++i)
+    {
+        if (Installed & AutoDetectModelBit(static_cast<AutoDetectModel>(i)))
+        {
+            return static_cast<AutoDetectModel>(i);
+        }
+    }
+    return std::nullopt;
+}
+
 DetectionTuning DetectionTuningFor(const AutoDetectTiming& InTiming)
 {
     const AutoDetectTiming Timing = ClampAutoDetectTiming(InTiming);

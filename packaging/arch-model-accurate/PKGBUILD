@@ -1,0 +1,25 @@
+# Maintainer: Roman Levin (Coldsteel48)
+#
+# Auto-detect's Accurate model for RamkolFX, packaged on its own: at ~280 MB
+# it is too big for the main package, and most machines can't run it on the
+# CPU (see data/models/README.md). Versioned by the model release
+# (models-<N>), not by RamkolFX.
+pkgname=ramkolfx-model-accurate
+pkgver=1
+pkgrel=1
+pkgdesc='Accurate Auto-detect model (EfficientAT mn40_as) for RamkolFX'
+arch=('any')
+url='https://github.com/Coldsteel48/RamkolFX'
+license=('MIT')
+depends=('ramkolfx')
+source=("audio_classifier_accurate-$pkgver.onnx::$url/releases/download/models-$pkgver/audio_classifier_accurate.onnx"
+        "LICENSE-EfficientAT::https://raw.githubusercontent.com/fschmid56/EfficientAT/a425fdce92572e602a1d5634799bd9f1f2efa806/LICENSE")
+noextract=("audio_classifier_accurate-$pkgver.onnx")
+sha256sums=('37445bf97d03811521fd5e8976f120c485b665782f9cc6a138ec4c17f0dfb6f6'
+            '7a45b1641304427db80df436cab61c04ddb634d97e9a8b7a93de41db940fa8b5')
+
+package() {
+  install -Dm644 "audio_classifier_accurate-$pkgver.onnx" \
+    "$pkgdir/usr/share/ramkolfx/models/audio_classifier_accurate.onnx"
+  install -Dm644 LICENSE-EfficientAT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-EfficientAT"
+}

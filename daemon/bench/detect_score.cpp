@@ -9,9 +9,14 @@
 // ramkolfx-detect-score: scores Auto-detect on a labelled test set
 // (docs/content-detect-plan.md, phase 7). Not installed.
 //
-//   ramkolfx-detect-score [--model PATH] [--provider cpu|cuda|...]
+//   ramkolfx-detect-score [--model PATH|fast|balanced|accurate]
+//                         [--provider cpu|cuda|...] [--run-ms N]
 //                         [--out FILE.tsv] [--baseline FILE.tsv]
 //                         [--seconds N] [--verbose] [PATH...]
+//
+// --run-ms N paces the runs the way the daemon's CPU governor would on a
+// machine where one run takes N ms (the default is the unstretched
+// cadence, whatever this machine's speed): what a slower PC would get.
 //
 // PATHs are clips or directories (default: the test set, see
 // DefaultTestSet). A clip's expected class is the name of the folder it
@@ -190,6 +195,7 @@ struct ClipResult
     std::array<int64_t, DetectedClassCount> HeldMs{};
     ClassScores Evidence{};                      // the smoother's, at the end
     int Runs = 0;
+    bool bGovernorGaveUp = false;                // --run-ms: the daemon would have given up
 
     double RightShare() const
     {
@@ -201,10 +207,11 @@ struct ClipResult
 
 // Replays Audio through the worker's chunking, cadence and smoother.
 bool ScoreClip(ContentClassifier& Classifier, const LabelMap& Map, const std::vector<float>& Audio,
-               ClipResult& Result, bool bVerbose, std::string& Error)
+               ClipResult& Result, bool bVerbose, double SimulatedRunMs, std::string& Error)
 {
     const AutoDetectTiming Timing;
     const SchedulerTuning Cadence = SchedulerTuningFor(Timing);
+    InferenceScheduler Governor(Cadence);
     DetectionSmoother Smoother(DetectionTuningFor(Timing));
     SilenceTracker Silence;
 
@@ -242,7 +249,16 @@ bool ScoreClip(ContentClassifier& Classifier, const LabelMap& Map, const std::ve
             Smoother.AddScores(Folded, EndMs);
             ++Result.Runs;
             const bool bSettled = Smoother.IsSettled(EndMs);
-            NextRunAtMs = EndMs + (bSettled ? Cadence.SlowIntervalMs : Cadence.FastIntervalMs);
+            if (SimulatedRunMs > 0)
+            {
+                Governor.OnRun(static_cast<int64_t>(SimulatedRunMs * 1000.0));
+                Result.bGovernorGaveUp = Result.bGovernorGaveUp || Governor.GaveUp();
+                NextRunAtMs = EndMs + Governor.NextIntervalMs(bSettled, false);
+            }
+            else
+            {
+                NextRunAtMs = EndMs + (bSettled ? Cadence.SlowIntervalMs : Cadence.FastIntervalMs);
+            }
             if (bVerbose)
             {
                 size_t Best = 1;
@@ -512,11 +528,13 @@ void CompareWithBaseline(const std::vector<ClipResult>& Results, const std::stri
 
 void Usage()
 {
-    std::printf("usage: ramkolfx-detect-score [--model PATH] [--provider cpu|cuda|openvino-gpu|openvino-npu]\n"
+    std::printf("usage: ramkolfx-detect-score [--model PATH|fast|balanced|accurate]\n"
+                "                             [--provider cpu|cuda|openvino-gpu|openvino-npu] [--run-ms N]\n"
                 "                             [--out FILE.tsv] [--baseline FILE.tsv] [--seconds N]\n"
                 "                             [--verbose] [PATH...]\n"
                 "PATHs are clips or folders (default: %s);\n"
-                "a clip's expected class is the name of its folder (Speech, Movie, Music, Rock, Hip-Hop, ...).\n",
+                "a clip's expected class is the name of its folder (Speech, Movie, Music, Rock, Hip-Hop, ...).\n"
+                "--run-ms N paces runs as the CPU limit would where one run takes N ms.\n",
                 DefaultTestSet().c_str());
 }
 } // namespace
@@ -528,6 +546,7 @@ int main(int Argc, char** Argv)
     std::string OutPath;
     std::string BaselinePath;
     double MaxSeconds = 0;
+    double SimulatedRunMs = 0;
     bool bVerbose = false;
     std::vector<std::string> Inputs;
     for (int i = 1; i < Argc; ++i)
@@ -537,6 +556,14 @@ int main(int Argc, char** Argv)
         if (Arg == "--model" && bHasValue)
         {
             Model = Argv[++i];
+            if (const auto Named = AutoDetectModelFromKey(Model))
+            {
+                Model = DefaultClassifierModelPaths(*Named).Model;
+            }
+        }
+        else if (Arg == "--run-ms" && bHasValue)
+        {
+            SimulatedRunMs = std::max(0.0, std::atof(Argv[++i]));
         }
         else if (Arg == "--provider" && bHasValue)
         {
@@ -632,6 +659,11 @@ int main(int Argc, char** Argv)
     std::vector<std::string> Missing;
     const LabelMap Map = LabelMap::Build(Classifier.Labels(), &Missing);
     std::printf("Model %s (%s), %zu clips\n", Model.c_str(), Loaded.Message.c_str(), Clips.size());
+    if (SimulatedRunMs > 0)
+    {
+        std::printf("Paced as if each run took %.1f ms (CPU limit %.1f%% of a core)\n", SimulatedRunMs,
+                    static_cast<double>(AutoDetectTiming{}.CpuLimitPercent));
+    }
     if (!Missing.empty())
     {
         std::printf("  %zu LabelMap labels not in the model\n", Missing.size());
@@ -654,7 +686,7 @@ int main(int Argc, char** Argv)
         {
             std::printf("  %s\n", Path.c_str());
         }
-        if (!ScoreClip(Classifier, Map, Audio, R, bVerbose, Error))
+        if (!ScoreClip(Classifier, Map, Audio, R, bVerbose, SimulatedRunMs, Error))
         {
             std::fprintf(stderr, "inference failed on %s: %s\n", Path.c_str(), Error.c_str());
             return 1;
@@ -664,6 +696,10 @@ int main(int Argc, char** Argv)
                     DetectedClassLabel(R.Expected), DetectedClassLabel(R.Verdict), 100.0 * R.RightShare(),
                     R.FirstClassMs >= 0 ? static_cast<double>(R.FirstClassMs) / 1000.0 : 0.0, R.Switches,
                     fs::path(Path).filename().c_str());
+        if (R.bGovernorGaveUp)
+        {
+            std::printf("  (too slow: the daemon would switch to a smaller model)\n");
+        }
         std::fflush(stdout);
         Results.push_back(std::move(R));
     }

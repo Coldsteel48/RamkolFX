@@ -39,12 +39,18 @@ struct FakeState
     std::atomic<int64_t> TeardownMs{0};   // how long destroying a classifier takes
     std::atomic<bool> bTearingDown{false};
     AutoDetectAvailability LoadVerdict = AutoDetectAvailability::Ok;
+    std::atomic<uint8_t> Installed{AutoDetectModelBit(AutoDetectModel::Fast)};
+    std::atomic<int> LastModel{-1};       // the model last loaded
+    // Models from this one up burn SlowSpinUs per run instead of SpinUs.
+    std::atomic<int> SlowFromModel{99};
+    std::atomic<int64_t> SlowSpinUs{0};
 };
 
 class FakeClassifier final : public ContentClassifier
 {
 public:
-    FakeClassifier(FakeState& InState, bool bInCpu) : State(InState), bCpu(bInCpu)
+    FakeClassifier(FakeState& InState, bool bInCpu, AutoDetectModel InModel)
+        : State(InState), bCpu(bInCpu), Model(InModel)
     {
     }
     ~FakeClassifier() override
@@ -78,7 +84,8 @@ public:
             return false;
         }
         State.bClassifying = true;
-        const int64_t Until = ThreadCpuTimeUs() + State.SpinUs;
+        const bool bSlow = static_cast<int>(Model) >= State.SlowFromModel;
+        const int64_t Until = ThreadCpuTimeUs() + (bSlow ? State.SlowSpinUs : State.SpinUs);
         while (ThreadCpuTimeUs() < Until)
         {
         }
@@ -99,6 +106,7 @@ public:
 private:
     FakeState& State;
     bool bCpu;
+    AutoDetectModel Model;
     std::vector<std::string> LabelNames{"Speech", "Music", "Jazz"};
 };
 
@@ -106,7 +114,8 @@ ClassifierBackend FakeBackend(FakeState& State, bool bAccelerator = false)
 {
     ClassifierBackend Backend;
     Backend.Probe = [] { return AutoDetectAvailability::Ok; };
-    Backend.Load = [&State, bAccelerator](InferenceDevice Device) {
+    Backend.InstalledModels = [&State] { return State.Installed.load(); };
+    Backend.Load = [&State, bAccelerator](InferenceDevice Device, AutoDetectModel Model) {
         ClassifierLoadResult Result;
         ++State.Loads;
         if (State.LoadVerdict != AutoDetectAvailability::Ok)
@@ -117,7 +126,8 @@ ClassifierBackend FakeBackend(FakeState& State, bool bAccelerator = false)
         }
         const bool bCpu = !bAccelerator || Device == InferenceDevice::Cpu;
         State.CpuLoads += bCpu ? 1 : 0;
-        Result.Classifier = std::make_unique<FakeClassifier>(State, bCpu);
+        State.LastModel = static_cast<int>(Model);
+        Result.Classifier = std::make_unique<FakeClassifier>(State, bCpu, Model);
         Result.Message = "fake";
         return Result;
     };
@@ -487,6 +497,75 @@ TEST(RaisingTheCpuLimitRetriesAfterTooSlow)
     TapAudio(Detector, 2000);
     REQUIRE(WaitFor([&] { return State.Runs >= RunsBefore + 4; }));
     CHECK(Detector.Availability() == AutoDetectAvailability::Ok);
+}
+
+TEST(ChosenModelLoadsOrTheNextSmallerInstalledOne)
+{
+    FakeState State;
+    State.Installed = AutoDetectModelBit(AutoDetectModel::Fast) | AutoDetectModelBit(AutoDetectModel::Balanced);
+    ContentDetector Detector(FakeBackend(State), FastTuning());
+    CHECK(Detector.Stats().InstalledModels == State.Installed);
+    Detector.SetModel(AutoDetectModel::Accurate); // not installed
+    Detector.SetActive(true, 1);
+    REQUIRE(WaitFor([&] { return Loaded(Detector); }));
+    CHECK(State.LastModel == static_cast<int>(AutoDetectModel::Balanced));
+    CHECK(Detector.Stats().Model == AutoDetectModel::Balanced);
+
+    // A new choice reloads, and so does re-picking the same one (a
+    // replaced file is read).
+    Detector.SetModel(AutoDetectModel::Fast);
+    REQUIRE(WaitFor([&] { return State.Loads == 2 && Loaded(Detector); }));
+    CHECK(Detector.Stats().Model == AutoDetectModel::Fast);
+    Detector.SetModel(AutoDetectModel::Fast);
+    REQUIRE(WaitFor([&] { return State.Loads == 3 && Loaded(Detector); }));
+}
+
+TEST(TooSlowModelStepsDownToASmallerOne)
+{
+    FakeState State;
+    State.Installed = 0b111;
+    State.SlowFromModel = static_cast<int>(AutoDetectModel::Balanced);
+    State.SlowSpinUs = 4000; // too slow at 1% (see TooSlowGivesUp)
+    ContentDetector Detector(FakeBackend(State), FastTuning());
+    Detector.SetModel(AutoDetectModel::Accurate);
+    Detector.SetActive(true, 1);
+    REQUIRE(WaitFor([&] { return Loaded(Detector); }));
+    CHECK(State.LastModel == static_cast<int>(AutoDetectModel::Accurate));
+    // Accurate, then Balanced, are too slow; Fast fits and keeps running.
+    // Each reload starts the window afresh, so keep the audio coming.
+    REQUIRE(WaitFor([&] {
+        TapAudio(Detector, 50);
+        return State.LastModel == static_cast<int>(AutoDetectModel::Fast) && Loaded(Detector);
+    }));
+    CHECK(State.Loads == 3);
+    const int RunsBefore = State.Runs;
+    TapAudio(Detector, 2000);
+    REQUIRE(WaitFor([&] { return State.Runs >= RunsBefore + 4; }));
+    CHECK(Detector.Availability() == AutoDetectAvailability::Ok);
+    CHECK(Detector.Stats().Model == AutoDetectModel::Fast);
+
+    // A bigger budget tries the chosen model again.
+    SchedulerTuning Cadence = FastTuning().Scheduler;
+    Cadence.MaxDutyCycle = 0.05f;
+    Detector.SetCadence(Cadence);
+    REQUIRE(WaitFor([&] { return State.LastModel == static_cast<int>(AutoDetectModel::Accurate) && Loaded(Detector); }));
+}
+
+TEST(SmallestModelTooSlowStillGivesUp)
+{
+    FakeState State;
+    State.Installed = AutoDetectModelBit(AutoDetectModel::Fast) | AutoDetectModelBit(AutoDetectModel::Balanced);
+    State.SpinUs = 4000; // every model too slow
+    ContentDetector Detector(FakeBackend(State), FastTuning());
+    Detector.SetModel(AutoDetectModel::Balanced);
+    Detector.SetActive(true, 1);
+    REQUIRE(WaitFor([&] { return Loaded(Detector); }));
+    REQUIRE(WaitFor([&] {
+        TapAudio(Detector, 50);
+        return Detector.Availability() == AutoDetectAvailability::TooSlow;
+    }));
+    CHECK(State.LastModel == static_cast<int>(AutoDetectModel::Fast));
+    CHECK(State.Loads == 2);
 }
 
 TEST(IdleUnloadAndReload)

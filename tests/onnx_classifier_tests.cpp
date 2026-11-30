@@ -259,16 +259,45 @@ TEST(BackendFallsBackToTheCpuWithoutAnNpu)
     const std::string Dir = std::filesystem::temp_directory_path() / "ramkolfx_test_models";
     std::filesystem::create_directories(Dir);
     WriteFile(Dir + "/audio_classifier.onnx", BuildStandInModel({}));
-    const ClassifierBackend Backend = MakeOnnxClassifierBackend({Dir + "/audio_classifier.onnx", ""});
+    ClassifierModelSet Models;
+    Models[static_cast<size_t>(AutoDetectModel::Fast)] = {Dir + "/audio_classifier.onnx", ""};
+    Models[static_cast<size_t>(AutoDetectModel::Balanced)] = {Dir + "/missing_balanced.onnx", ""};
+    const ClassifierBackend Backend = MakeOnnxClassifierBackend(Models);
     CHECK(Backend.Probe() == AutoDetectAvailability::Ok);
-    ClassifierLoadResult Loaded = Backend.Load(InferenceDevice::Auto);
+    CHECK(Backend.InstalledModels() == AutoDetectModelBit(AutoDetectModel::Fast));
+    ClassifierLoadResult Loaded = Backend.Load(InferenceDevice::Auto, AutoDetectModel::Fast);
     REQUIRE(Loaded.Classifier);
     std::printf("  %s\n", Loaded.Message.c_str());
+    CHECK(Backend.Load(InferenceDevice::Cpu, AutoDetectModel::Balanced).Availability == AutoDetectAvailability::NoModel);
+    CHECK(Backend.Load(InferenceDevice::Cpu, AutoDetectModel::Accurate).Availability == AutoDetectAvailability::NoModel);
 
-    const ClassifierBackend Missing = MakeOnnxClassifierBackend({Dir + "/nope.onnx", ""});
+    ClassifierModelSet None;
+    None[0] = {Dir + "/nope.onnx", ""};
+    const ClassifierBackend Missing = MakeOnnxClassifierBackend(None);
     CHECK(Missing.Probe() == AutoDetectAvailability::NoModel);
-    CHECK(Missing.Load(InferenceDevice::Cpu).Availability == AutoDetectAvailability::NoModel);
+    CHECK(Missing.InstalledModels() == 0);
+    CHECK(Missing.Load(InferenceDevice::Cpu, AutoDetectModel::Fast).Availability == AutoDetectAvailability::NoModel);
     std::filesystem::remove_all(Dir);
+}
+
+TEST(EachModelHasItsOwnFiles)
+{
+    const char* Old = std::getenv("RAMKOLFX_MODEL_DIR");
+    const std::string Saved = Old ? Old : "";
+    setenv("RAMKOLFX_MODEL_DIR", "/m", 1);
+    const ClassifierModelSet Set = DefaultClassifierModelSet();
+    CHECK(Set[0].Model == "/m/audio_classifier.onnx" && Set[0].NpuModel == "/m/audio_classifier.int8.onnx");
+    CHECK(Set[1].Model == "/m/audio_classifier_balanced.onnx");
+    CHECK(Set[2].Model == "/m/audio_classifier_accurate.onnx");
+    CHECK(DefaultClassifierModelPaths().Model == Set[0].Model);
+    if (Old)
+    {
+        setenv("RAMKOLFX_MODEL_DIR", Saved.c_str(), 1);
+    }
+    else
+    {
+        unsetenv("RAMKOLFX_MODEL_DIR");
+    }
 }
 
 TEST(GoldenClipsComeOutAsTheirClass)

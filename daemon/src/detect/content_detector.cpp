@@ -108,12 +108,33 @@ void DumpRun(const std::string& Dir, uint64_t Run, std::span<const float> Sample
             Path.c_str(), Line.c_str(), Classes.c_str());
 }
 
+uint8_t InstalledModelsOf(const ClassifierBackend& Backend)
+{
+    return Backend.InstalledModels ? Backend.InstalledModels() : AutoDetectModelBit(AutoDetectModel::Fast);
+}
+
+AutoDetectModel SmallerModel(AutoDetectModel Model)
+{
+    return static_cast<AutoDetectModel>(static_cast<uint8_t>(Model) - 1);
+}
+
+const char* ModelName(AutoDetectModel Model)
+{
+    const char* Label = AutoDetectModelLabel(Model);
+    return Label ? Label : "?";
+}
+
 void LowerOwnPriority()
 {
-    // Only CPU nobody else wants: under load detection stalls and the
-    // last class holds, which is the right outcome.
+    // As little CPU as possible: under load detection slows down and the
+    // last class holds, which is the right outcome. Not SCHED_IDLE: that
+    // class can be starved outright, and this thread takes Mutex, which the
+    // main loop and the control threads also take - a starved holder would
+    // stall them for as long as a game keeps every core busy. Nice 19 under
+    // SCHED_BATCH still gets a sliver of every core, enough to finish a
+    // short critical section.
     sched_param Param{};
-    pthread_setschedparam(pthread_self(), SCHED_IDLE, &Param);
+    pthread_setschedparam(pthread_self(), SCHED_BATCH, &Param);
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 19);
 }
 } // namespace
@@ -140,6 +161,7 @@ ContentDetector::ContentDetector(ClassifierBackend InBackend, ContentDetectorTun
         DumpDir = Dump;
     }
     CurrentAvailability = Backend.Probe ? Backend.Probe() : AutoDetectAvailability::Ok;
+    InstalledModels = InstalledModelsOf(Backend);
     Chunk.resize(static_cast<size_t>(Tuning.InputRate * Tuning.ChunkMs / 1000));
     Drained.resize(Chunk.size());
 }
@@ -213,7 +235,8 @@ void ContentDetector::SetDevice(InferenceDevice NewDevice)
 {
     {
         std::lock_guard Lock(Mutex);
-        bDeviceChanged = bDeviceChanged || NewDevice != Device;
+        const bool bWasSteppedDown = ResetModelCeiling(); // the new device may run the bigger one
+        bDeviceChanged = bDeviceChanged || NewDevice != Device || bWasSteppedDown;
         Device = NewDevice;
         if (bVerdictFromLoad)
         {
@@ -225,12 +248,41 @@ void ContentDetector::SetDevice(InferenceDevice NewDevice)
     Wake.notify_all();
 }
 
+void ContentDetector::SetModel(AutoDetectModel NewModel)
+{
+    const uint8_t Installed = InstalledModelsOf(Backend);
+    {
+        std::lock_guard Lock(Mutex);
+        ChosenModel = NewModel;
+        ResetModelCeiling();
+        InstalledModels = Installed;
+        bDeviceChanged = true; // also when unchanged: reads a replaced file
+        if (bVerdictFromLoad)
+        {
+            bVerdictFromLoad = false;
+            CurrentAvailability = Backend.Probe ? Backend.Probe() : AutoDetectAvailability::Ok;
+        }
+    }
+    Wake.notify_all();
+}
+
+bool ContentDetector::ResetModelCeiling()
+{
+    const bool bWasLowered = ModelCeiling != LargestModel;
+    ModelCeiling = LargestModel;
+    return bWasLowered;
+}
+
 void ContentDetector::SetCadence(const SchedulerTuning& Cadence)
 {
     {
         std::lock_guard Lock(Mutex);
         Scheduler.SetTuning(Cadence);
         bCadenceChanged = true;
+        if (ResetModelCeiling())
+        {
+            bDeviceChanged = true; // the new budget may fit the bigger model
+        }
         if (bVerdictFromLoad && CurrentAvailability == AutoDetectAvailability::TooSlow)
         {
             // Judged against the old budget: try again under the new one.
@@ -243,7 +295,9 @@ void ContentDetector::SetCadence(const SchedulerTuning& Cadence)
 
 void ContentDetector::RefreshAvailability()
 {
+    const uint8_t Installed = InstalledModelsOf(Backend);
     std::lock_guard Lock(Mutex);
+    InstalledModels = Installed;
     if (bVerdictFromLoad || !Backend.Probe || !DeviceLabel.empty())
     {
         return; // a load's verdict, or loaded and working
@@ -277,6 +331,8 @@ DetectorStats ContentDetector::Stats() const
     Out.Availability = CurrentAvailability;
     Out.bLoaded = !DeviceLabel.empty();
     Out.DeviceLabel = DeviceLabel;
+    Out.Model = LoadedModel;
+    Out.InstalledModels = InstalledModels;
     Out.P50Us = Scheduler.PercentileUs(0.5f);
     Out.P95Us = Scheduler.PercentileUs(0.95f);
     Out.Runs = Scheduler.RunCount();
@@ -388,8 +444,21 @@ void ContentDetector::Run()
 bool ContentDetector::LoadClassifier(std::unique_lock<std::mutex>& Lock, InferenceDevice LoadDevice)
 {
     const int64_t RssBefore = ResidentKb();
+    const AutoDetectModel Chosen = ChosenModel;
+    const AutoDetectModel Ceiling = ModelCeiling;
     Lock.unlock();
-    ClassifierLoadResult Result = Backend.Load(LoadDevice);
+    const uint8_t Installed = InstalledModelsOf(Backend);
+    const std::optional<AutoDetectModel> Model = PickDetectModel(Chosen, Ceiling, Installed);
+    ClassifierLoadResult Result;
+    if (Model)
+    {
+        Result = Backend.Load(LoadDevice, *Model);
+    }
+    else
+    {
+        Result.Availability = Installed != 0 ? AutoDetectAvailability::TooSlow : AutoDetectAvailability::NoModel;
+        Result.Message = Installed != 0 ? "no installed model is fast enough here" : "no classifier model is installed";
+    }
     std::vector<std::string> Missing;
     LabelMap NewLabels;
     if (Result.Classifier)
@@ -403,6 +472,7 @@ bool ContentDetector::LoadClassifier(std::unique_lock<std::mutex>& Lock, Inferen
         }
     }
     Lock.lock();
+    InstalledModels = Installed;
 
     if (!Result.Classifier)
     {
@@ -412,7 +482,11 @@ bool ContentDetector::LoadClassifier(std::unique_lock<std::mutex>& Lock, Inferen
         fprintf(stderr, "[ramkolfxd] auto-detect unavailable: %s\n", Result.Message.c_str());
         return false;
     }
-    fprintf(stderr, "[ramkolfxd] auto-detect: %s\n", Result.Message.c_str());
+    fprintf(stderr, "[ramkolfxd] auto-detect: %s model, %s\n", ModelName(*Model), Result.Message.c_str());
+    if (*Model < Chosen && Ceiling >= Chosen)
+    {
+        fprintf(stderr, "[ramkolfxd] auto-detect: the %s model isn't installed\n", ModelName(Chosen));
+    }
     if (!Missing.empty())
     {
         fprintf(stderr, "[ramkolfxd] auto-detect: %zu expected labels not in the model (first: '%s')\n",
@@ -420,6 +494,7 @@ bool ContentDetector::LoadClassifier(std::unique_lock<std::mutex>& Lock, Inferen
     }
 
     Classifier = std::move(Result.Classifier);
+    LoadedModel = *Model;
     Labels = std::move(NewLabels);
     ToModelRate.emplace(Tuning.InputRate, Classifier->SampleRate());
     ModelInput.resize(Classifier->InputSamples());
@@ -593,6 +668,21 @@ void ContentDetector::Step(std::unique_lock<std::mutex>& Lock)
     }
 
     Scheduler.OnRun(CpuUs);
+    if (Scheduler.GaveUp() && LoadedModel != AutoDetectModel::Fast &&
+        PickDetectModel(ChosenModel, SmallerModel(LoadedModel), InstalledModels))
+    {
+        // Too slow for the budget here, but a smaller model may fit: step
+        // down to it rather than stopping. Until the model, device or
+        // budget changes.
+        fprintf(stderr,
+                "[ramkolfxd] auto-detect: the %s model takes %.1f ms on %s, too slow to stay under %.0f%% of a "
+                "core - switching to a smaller one\n",
+                ModelName(LoadedModel), static_cast<double>(Scheduler.PercentileUs(0.5f)) / 1000.0,
+                DeviceLabel.c_str(), static_cast<double>(Scheduler.GetTuning().MaxDutyCycle) * 100.0);
+        ModelCeiling = SmallerModel(LoadedModel);
+        Unload(Lock);
+        return;
+    }
     if (Scheduler.GaveUp())
     {
         fprintf(stderr,

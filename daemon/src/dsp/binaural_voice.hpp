@@ -29,9 +29,13 @@ public:
     // channels respectively (interleaved for the latter).
     void Process(const float* MonoInput, float* StereoOutput, uint32 Frames);
 
+    // Called by CrossfadingSlot on the audio thread when this filter replaces
+    // Previous, so a moved/retuned voice convolves the audio that came
+    // before the swap rather than starting from silence (see CrossfadingSlot).
+    void InheritState(const BinauralVoiceFilter& Previous);
+
 private:
-    PartitionedConvolver LeftConvolver;
-    PartitionedConvolver RightConvolver;
+    ConvolverBank Bank; // one input, both ears: a single forward FFT per block
 
     // Per-call scratch for the convolvers' separate mono outputs, sized
     // once against MaxProcessFrames so Process() never allocates - same

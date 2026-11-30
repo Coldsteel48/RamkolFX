@@ -11,7 +11,7 @@
 // run it on the reference old and new machines before calling a
 // detection change done (CI timing is too noisy to gate on).
 //
-//   ramkolfx-detect-bench [--model PATH] [--device auto|cpu|gpu|npu]
+//   ramkolfx-detect-bench [--model PATH|fast|balanced|accurate] [--device auto|cpu|gpu|npu]
 //                         [--provider cpu|cuda|openvino-gpu|openvino-npu]
 //                         [--wav FILE] [--runs N]
 //
@@ -125,7 +125,7 @@ void BenchTap()
 {
     std::printf("RT tap (budget: < %.0f%% of the block's duration)\n", TapBudgetPercent);
     ClassifierBackend Backend;
-    Backend.Load = [](InferenceDevice) {
+    Backend.Load = [](InferenceDevice, AutoDetectModel) {
         ClassifierLoadResult Result;
         Result.Classifier = std::make_unique<NullClassifier>();
         Result.Message = "null classifier (tap benchmark)";
@@ -226,7 +226,9 @@ int BenchInference(const std::string& ModelPath, const std::string& Device, cons
             std::printf("  unknown --device '%s'\n", Device.c_str());
             return 2;
         }
-        Loaded = MakeOnnxClassifierBackend(Paths).Load(*Policy);
+        ClassifierModelSet Models;
+        Models[0] = Paths;
+        Loaded = MakeOnnxClassifierBackend(Models).Load(*Policy, AutoDetectModel::Fast);
     }
     const double LoadMs = static_cast<double>(NowUs() - LoadStart) / 1000.0;
     if (!Loaded.Classifier)
@@ -353,7 +355,7 @@ int BenchInference(const std::string& ModelPath, const std::string& Device, cons
 
 void Usage()
 {
-    std::printf("usage: ramkolfx-detect-bench [--model PATH] [--device auto|cpu|gpu|npu]\n"
+    std::printf("usage: ramkolfx-detect-bench [--model PATH|fast|balanced|accurate] [--device auto|cpu|gpu|npu]\n"
                 "                             [--provider cpu|cuda|openvino-gpu|openvino-npu]\n"
                 "                             [--wav FILE] [--runs N] [--tap-only]\n");
 }
@@ -374,6 +376,10 @@ int main(int Argc, char** Argv)
         if (Arg == "--model" && bHasValue)
         {
             Model = Argv[++i];
+            if (const auto Named = AutoDetectModelFromKey(Model))
+            {
+                Model = DefaultClassifierModelPaths(*Named).Model;
+            }
         }
         else if (Arg == "--device" && bHasValue)
         {

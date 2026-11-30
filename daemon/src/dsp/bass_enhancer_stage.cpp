@@ -13,7 +13,7 @@ namespace ramkolfx
 
 BassEnhancerStage::BassEnhancerStage(const BassEnhancerSettings& InitialSettings, float InSampleRate)
     : SampleRate(InSampleRate),
-      Slot(std::make_shared<BassEnhancerFilter>(InitialSettings, SampleRate),
+      Slot(std::make_unique<BassEnhancerFilter>(InitialSettings, SampleRate),
            static_cast<uint32>(0.05f * InSampleRate), // ~50ms crossfade
            ChannelsPerFrame)
 {
@@ -21,7 +21,7 @@ BassEnhancerStage::BassEnhancerStage(const BassEnhancerSettings& InitialSettings
 
 void BassEnhancerStage::SetSettings(const BassEnhancerSettings& Settings)
 {
-    Slot.Publish(std::make_shared<BassEnhancerFilter>(Settings, SampleRate));
+    Slot.Publish(std::make_unique<BassEnhancerFilter>(Settings, SampleRate));
 }
 
 void BassEnhancerStage::CollectGarbage()

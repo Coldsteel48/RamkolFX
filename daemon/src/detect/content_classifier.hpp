@@ -61,11 +61,15 @@ struct ClassifierLoadResult
 struct ClassifierBackend
 {
     // Cheap check for the GUI's enabled/disabled state: do the runtime
-    // and model files exist? Must not load anything.
+    // and any model's files exist? Must not load anything.
     std::function<AutoDetectAvailability()> Probe;
-    // Builds a classifier for the device policy. Slow (model load,
-    // accelerator validation); called on the detection worker only.
-    std::function<ClassifierLoadResult(InferenceDevice Device)> Load;
+    // Which models' files exist (AutoDetectModelBit set), equally cheap.
+    // Unset: only Fast.
+    std::function<uint8_t()> InstalledModels;
+    // Builds a classifier from one model for the device policy. Slow
+    // (model load, accelerator validation); called on the detection
+    // worker only.
+    std::function<ClassifierLoadResult(InferenceDevice Device, AutoDetectModel Model)> Load;
 };
 
 // CPU time used by the calling thread - what inference costs the

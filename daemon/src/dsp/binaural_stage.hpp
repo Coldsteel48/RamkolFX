@@ -120,8 +120,9 @@ private:
     AmbisonicsStage FallbackStage;
 
     HrtfLoader Hrtf;
-    std::array<PartitionedConvolver, VirtualSpeakerCount> LeftConvolvers;
-    std::array<PartitionedConvolver, VirtualSpeakerCount> RightConvolvers;
+    // All virtual speakers' HRIR convolution, sharing one forward FFT per
+    // speaker and one inverse FFT per ear (see ConvolverBank).
+    ConvolverBank Bank;
 
     // Fixed virtual speaker decode directions (0 deg = front, positive =
     // left), independent of SpeakerLayout's live-repositionable encode

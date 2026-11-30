@@ -125,6 +125,9 @@ private:
     // Returns whichever concrete stage Mode currently selects.
     DspStage& ActiveStage();
 
+    // The stage that renders the given spatial mode.
+    DspStage& StageFor(SpatialMode InMode);
+
     // Picks the output device Run() should start HardwareOutput on: a
     // persisted choice from LoadedSettings if it's non-empty and still
     // present in Devices (populated via a prior WaitForInitialSync() call),
@@ -336,6 +339,8 @@ private:
     std::unique_ptr<ContentDetector> Detector;
     // The device policy last set (persisted as auto_detect.device).
     std::atomic<InferenceDevice> AutoDetectDevicePolicy{InferenceDevice::Auto};
+    // The model last chosen (persisted as auto_detect.model).
+    std::atomic<AutoDetectModel> AutoDetectModelChoice{AutoDetectModel::Fast};
     // Main loop only: counts AutoSwitchTimer ticks between re-probes of an
     // unavailable runtime/model (see ContentDetector::RefreshAvailability).
     int TicksSinceAvailabilityProbe = 0;
@@ -438,6 +443,27 @@ private:
     // Scratch buffer for the DSP stage's stereo output, reused per virtual
     // sink callback to avoid allocating on the realtime thread.
     std::vector<float> DspScratch;
+
+    // Second stereo buffer, used only while crossfading between two spatial
+    // modes: the outgoing mode renders here while the new one renders into
+    // DspScratch.
+    std::vector<float> FadeScratch;
+
+    // Spatial-mode crossfade state. Realtime audio thread only. Switching
+    // Off/Basic/Advanced fades over ModeFadeFrames instead of cutting, since
+    // the stage being switched to has been idle and holds stale filter
+    // history.
+    bool bHavePrevMode = false;
+    SpatialMode PrevMode = SpatialMode::Off;
+    SpatialMode FadeFromMode = SpatialMode::Off;
+    uint32 ModeFadeRemaining = 0;
+
+    // Frames of stale audio HandleHardwareOutputRequest dropped to keep the
+    // output from lagging behind (see there), and how many of those the
+    // main loop has already logged. Written by the audio thread, logged
+    // from the AutoSwitchTimer tick.
+    std::atomic<uint64> LatencyTrimmedFrames{0};
+    uint64 LoggedLatencyTrimmedFrames = 0;
 
     // Holds the 7.1 signal actually fed to the active DSP stage: either a
     // copy of the captured input or synthesized test noise, with muted

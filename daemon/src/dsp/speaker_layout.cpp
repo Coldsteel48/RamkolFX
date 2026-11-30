@@ -43,6 +43,10 @@ SpeakerLayout::SpeakerLayout()
 
 void SpeakerLayout::SetSpeakerAzimuth(SpeakerChannel Speaker, float AzimuthDegrees)
 {
+    if (!std::isfinite(AzimuthDegrees))
+    {
+        return; // NaN/Inf from a bad client or config: keep the current value
+    }
     SpeakerAzimuthDegrees[Speaker].store(AzimuthDegrees, std::memory_order_relaxed);
 }
 
@@ -53,6 +57,10 @@ float SpeakerLayout::GetSpeakerAzimuth(SpeakerChannel Speaker) const
 
 void SpeakerLayout::SetSpeakerDistance(SpeakerChannel Speaker, float DistanceMeters)
 {
+    if (!std::isfinite(DistanceMeters))
+    {
+        return; // std::clamp passes NaN through, which would NaN the speaker gain
+    }
     const float Clamped = std::clamp(DistanceMeters, MinSpeakerDistanceMeters, MaxSpeakerDistanceMeters);
     SpeakerDistanceMeters[Speaker].store(Clamped, std::memory_order_relaxed);
 }

@@ -64,6 +64,17 @@ constexpr uint32 MaxScratchFrames = MaxProcessFrames;
 // enough not to be unpleasant or risk clipping once decoded/summed.
 constexpr float TestNoiseGain = 0.25f;
 
+// Crossfade length when the spatial mode changes.
+constexpr uint32 ModeFadeFrames = HardwareOutput::SampleRate / 50; // 20 ms
+
+// The playback side is allowed to run this far behind the capture side
+// before HandleHardwareOutputRequest drops the excess, and trims back to
+// LatencyTargetFrames of cushion when it does. Beyond a few quanta, a
+// backlog only means stale audio: the output stream was stalled (device
+// switch, suspend) or the two clocks drifted apart.
+constexpr uint32 LatencyHighWaterFrames = HardwareOutput::SampleRate / 10; // 100 ms
+constexpr uint32 LatencyTargetFrames = HardwareOutput::SampleRate / 50;    // 20 ms
+
 int64_t SteadyNowMs()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -348,8 +359,9 @@ int AudioEngine::Run()
     pw_loop_add_signal(Loop, SIGTERM, OnSignal, this);
 
     DspScratch.resize(MaxScratchFrames * HardwareOutput::Channels);
+    FadeScratch.resize(MaxScratchFrames * HardwareOutput::Channels);
     InputScratch.resize(MaxScratchFrames * VirtualSink::Channels);
-    Detector = std::make_unique<ContentDetector>(MakeOnnxClassifierBackend(DefaultClassifierModelPaths()));
+    Detector = std::make_unique<ContentDetector>(MakeOnnxClassifierBackend(DefaultClassifierModelSet()));
     OffStage = std::make_unique<PassthroughStage>();
     BasicStage = std::make_unique<AmbisonicsStage>(SharedLayout);
 
@@ -363,6 +375,8 @@ int AudioEngine::Run()
     {
         AutoDetectDevicePolicy.store(LoadedSettings->AutoDetectDevice, std::memory_order_relaxed);
         Detector->SetDevice(LoadedSettings->AutoDetectDevice);
+        AutoDetectModelChoice.store(LoadedSettings->DetectModel, std::memory_order_relaxed);
+        Detector->SetModel(LoadedSettings->DetectModel);
         ApplyAutoDetectTiming(LoadedSettings->DetectTiming);
         {
             std::lock_guard<std::mutex> Lock(AutoSwitchMutex);
@@ -697,7 +711,12 @@ void AudioEngine::Teardown()
 
 DspStage& AudioEngine::ActiveStage()
 {
-    switch (Mode.load(std::memory_order_relaxed))
+    return StageFor(Mode.load(std::memory_order_relaxed));
+}
+
+DspStage& AudioEngine::StageFor(SpatialMode InMode)
+{
+    switch (InMode)
     {
     case SpatialMode::Basic:
         return *BasicStage;
@@ -716,21 +735,61 @@ void AudioEngine::HandleVirtualSinkAudio(const float* Interleaved, uint32 Frames
         Frames = MaxScratchFrames; // drop overflow rather than overrun the scratch buffer
     }
 
-    if (bTestNoiseEnabled.load(std::memory_order_relaxed))
+    const bool bTestNoise = bTestNoiseEnabled.load(std::memory_order_relaxed);
+    if (bTestNoise)
     {
         FillTestNoise(InputScratch.data(), Frames);
     }
     else
     {
-        std::memcpy(InputScratch.data(), Interleaved, sizeof(float) * Frames * VirtualSink::Channels);
+        // A client that emits NaN/Inf would otherwise poison every IIR
+        // filter downstream (the state never recovers); silence it here.
+        // Branch-free so the common all-finite case stays cheap.
+        const size_t SampleCount = static_cast<size_t>(Frames) * VirtualSink::Channels;
+        for (size_t Index = 0; Index < SampleCount; ++Index)
+        {
+            const float Sample = Interleaved[Index];
+            InputScratch[Index] = std::isfinite(Sample) ? Sample : 0.0f;
+        }
     }
     static_assert(VirtualSink::Channels == 8, "ContentDetector::Tap takes 7.1 input");
-    Detector->Tap(InputScratch.data(), Frames);
+    if (!bTestNoise) // calibration noise isn't content, and would drive Auto-detect
+    {
+        Detector->Tap(InputScratch.data(), Frames);
+    }
     ApplySpeakerGains(InputScratch.data(), Frames);
     MeterChannelPeaks(InputScratch.data(), Frames);
 
-    ActiveStage().Process(InputScratch.data(), VirtualSink::Channels, DspScratch.data(),
-                           HardwareOutput::Channels, Frames);
+    const SpatialMode CurrentMode = Mode.load(std::memory_order_relaxed);
+    if (!bHavePrevMode)
+    {
+        PrevMode = CurrentMode;
+        bHavePrevMode = true;
+    }
+    else if (CurrentMode != PrevMode)
+    {
+        FadeFromMode = PrevMode;
+        PrevMode = CurrentMode;
+        ModeFadeRemaining = ModeFadeFrames;
+    }
+
+    StageFor(CurrentMode).Process(InputScratch.data(), VirtualSink::Channels, DspScratch.data(),
+                                   HardwareOutput::Channels, Frames);
+    if (ModeFadeRemaining > 0)
+    {
+        StageFor(FadeFromMode).Process(InputScratch.data(), VirtualSink::Channels, FadeScratch.data(),
+                                        HardwareOutput::Channels, Frames);
+        for (uint32 FrameIndex = 0; FrameIndex < Frames && ModeFadeRemaining > 0; ++FrameIndex, --ModeFadeRemaining)
+        {
+            const float NewGain = 1.0f - static_cast<float>(ModeFadeRemaining) / static_cast<float>(ModeFadeFrames);
+            const float OldGain = 1.0f - NewGain;
+            for (uint32 Channel = 0; Channel < HardwareOutput::Channels; ++Channel)
+            {
+                const size_t Index = static_cast<size_t>(FrameIndex) * HardwareOutput::Channels + Channel;
+                DspScratch[Index] = FadeScratch[Index] * OldGain + DspScratch[Index] * NewGain;
+            }
+        }
+    }
     HwEq->Process(DspScratch.data(), HardwareOutput::Channels, DspScratch.data(), HardwareOutput::Channels,
                   Frames);
     BassEnhancer->Process(DspScratch.data(), HardwareOutput::Channels, DspScratch.data(),
@@ -843,7 +902,25 @@ void AudioEngine::FillTestNoise(float* Interleaved, uint32 Frames)
 
 uint32 AudioEngine::HandleHardwareOutputRequest(float* Interleaved, uint32 Frames)
 {
-    const size_t Popped = StereoMixBuffer.Pop(Interleaved, Frames * HardwareOutput::Channels);
+    constexpr size_t Channels = HardwareOutput::Channels;
+    const size_t Wanted = static_cast<size_t>(Frames) * Channels;
+
+    // The capture and playback streams are separate nodes bridged by a ring
+    // buffer, with nothing pacing one against the other. If the output
+    // stalled (device switch, suspend) or the clocks drifted, the backlog
+    // never drains by itself: audio would play late for as long as it runs.
+    // Past a few quanta plus HighWater, drop the oldest down to a small
+    // cushion - one audible glitch instead of a lasting lip-sync delay.
+    const size_t Available = StereoMixBuffer.AvailableToRead();
+    if (Available > Wanted * 3 + static_cast<size_t>(LatencyHighWaterFrames) * Channels)
+    {
+        size_t ToDrop = Available - (Wanted + static_cast<size_t>(LatencyTargetFrames) * Channels);
+        ToDrop -= ToDrop % Channels; // whole frames only, so left/right stay paired
+        const size_t Dropped = StereoMixBuffer.Discard(ToDrop);
+        LatencyTrimmedFrames.fetch_add(Dropped / Channels, std::memory_order_relaxed);
+    }
+
+    const size_t Popped = StereoMixBuffer.Pop(Interleaved, Wanted);
     return static_cast<uint32>(Popped / HardwareOutput::Channels);
 }
 
@@ -1114,6 +1191,17 @@ std::vector<uint8> AudioEngine::HandleControlCommand(const Command& InCommand)
         Detector->SetDevice(InCommand.DeviceValue);
         fprintf(stderr, "[ramkolfxd] auto-detect: device set to %s\n", InferenceDeviceKey(InCommand.DeviceValue));
     }
+    else if (InCommand.CommandOpcode == Opcode::SetAutoDetectModel)
+    {
+        if (AutoDetectModelChoice.exchange(InCommand.ModelValue) != InCommand.ModelValue)
+        {
+            bPersistedStateChanged = true;
+        }
+        // Also when unchanged: re-picking reloads the file and retries a
+        // model that was too slow.
+        Detector->SetModel(InCommand.ModelValue);
+        fprintf(stderr, "[ramkolfxd] auto-detect: model set to %s\n", AutoDetectModelKey(InCommand.ModelValue));
+    }
     else if (InCommand.CommandOpcode == Opcode::SetAutoDetectTiming)
     {
         bPersistedStateChanged = ApplyAutoDetectTiming(InCommand.Timing);
@@ -1195,6 +1283,9 @@ Status AudioEngine::BuildStatus()
     OutStatus.AutoDetect = Detection.Availability;
     OutStatus.InferenceDeviceLabel = Detection.DeviceLabel;
     OutStatus.AutoDetectDevice = AutoDetectDevicePolicy.load(std::memory_order_relaxed);
+    OutStatus.ChosenModel = AutoDetectModelChoice.load(std::memory_order_relaxed);
+    OutStatus.RunningModel = Detection.bLoaded ? Detection.Model : OutStatus.ChosenModel;
+    OutStatus.AutoDetectModelsInstalled = Detection.InstalledModels;
     for (uint8 i = 0; i < SpeakerCount; ++i)
     {
         OutStatus.SpeakerAzimuthDegrees[i] =
@@ -1227,6 +1318,7 @@ void AudioEngine::PersistCurrentSettings()
     ToSave.bPresetModified = CurrentStatus.bPresetModified;
     ToSave.bActivePresetBuiltIn = FindBuiltInEqPreset(CurrentStatus.ActivePresetName) != nullptr;
     ToSave.AutoDetectDevice = CurrentStatus.AutoDetectDevice;
+    ToSave.DetectModel = CurrentStatus.ChosenModel;
     ToSave.DetectTiming = CurrentStatus.DetectTiming;
     ToSave.Priority = CurrentStatus.Priority;
     {
@@ -1695,6 +1787,20 @@ void AudioEngine::OnAutoSwitchTimer(void* Data, uint64 Expirations)
     {
         Self->bSettingsDirty.store(true);
     }
+    if (const uint64 Trimmed = Self->LatencyTrimmedFrames.load(std::memory_order_relaxed);
+        Trimmed != Self->LoggedLatencyTrimmedFrames)
+    {
+        fprintf(stderr, "[ramkolfxd] output fell behind: dropped %llu frames of stale audio\n",
+                static_cast<unsigned long long>(Trimmed - Self->LoggedLatencyTrimmedFrames));
+        Self->LoggedLatencyTrimmedFrames = Trimmed;
+    }
+    // Auto-switch republishes the EQ curve and bass settings on this timer
+    // with no client connected, and HandleControlCommand's collection never
+    // runs then: without this the faded-out filters pile up in the slots'
+    // trash until a crossfade has to free one on the audio thread.
+    Self->AdvancedStage->CollectGarbage();
+    Self->HwEq->CollectGarbage();
+    Self->BassEnhancer->CollectGarbage();
     Self->FlushSettingsIfDirty();
 }
 

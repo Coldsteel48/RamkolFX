@@ -632,17 +632,34 @@ that can show whether a change helps.
    # change the model or the tuning, rebuild, then:
    build/daemon/ramkolfx-detect-score --baseline baseline.tsv
    ```
-8. **Model plumbing.** Three changes, none of which needs a new model:
+8. **Model plumbing.** Four changes, none of which needs a new model:
+   - *A model choice.* *(Done, 2026-11-30.)* `SetAutoDetectModel` picks
+     Fast (mn10), Balanced (mn20) or Accurate (mn40), persisted as
+     `auto_detect.model`; the Status says which is chosen, which is
+     running and which are installed, and the GUI's Auto-detect card has
+     a Model combo.
+     - *Files:* `audio_classifier.onnx`, `audio_classifier_balanced.onnx`
+       and `audio_classifier_accurate.onnx` in the model directory. Fast
+       and Balanced ship in the packages; Accurate (278 MB) is a release
+       asset (`models-1`), packaged on its own as
+       `ramkolfx-model-accurate` (see `data/models/README.md`).
+     - *Fallback:* `PickDetectModel` loads the chosen model, or the next
+       smaller installed one. When the governor gives up on a model, the
+       worker steps down to the next smaller one instead of reporting
+       TooSlow; only the smallest model left can be TooSlow. A new
+       device, budget or model choice lifts the step-down.
+     - *Default:* Fast. The daemon doesn't move to a bigger model on its
+       own.
    - *Classes from metadata.* The model's metadata maps its labels to
      classes, instead of the AudioSet names hard-coded in `DefaultFold`.
      A model with non-AudioSet labels (`rock`, `jazz`) then loads; today
      it is refused for lacking Speech/Music labels.
    - *An optional second model.* A genre model that runs only on
      windows the first model hears as music.
-   - *A reload command.* A replaced model file is picked up without a
-     daemon restart. Today a new file is only read on the next load:
-     after a restart, a "Run detection on" change, or the 5-minute idle
-     unload.
+   - *A reload command.* *(Partly done.)* Picking a model again
+     (`SetAutoDetectModel`, even unchanged) reloads its file. Otherwise a
+     new file is only read on the next load: after a restart, a "Run
+     detection on" change, or the 5-minute idle unload.
 9. **A better genre model.** It needs a permissive license, since
    non-commercial weights conflict with the commercial license. That
    rules out Essentia's Discogs and Jamendo models. The options are a
@@ -691,15 +708,34 @@ that can show whether a change helps.
      | mn20, 10 s | 72 | 47 | |
      | mn30, 3 s | 70 | 40.4 | |
      | mn40, 3 s | 77 | 65 | |
+     | **mn40, 5 s (Accurate)** | **78** | 70 | 339 MB |
      | mn40_ext, 3 s | 74 | 65 | |
 
      - *Noise:* the order isn't monotonic (mn30 below mn20), so a few
        clips either way is noise. On the FMA tracks every model scores
        53–57%.
-     - *Why mn20 isn't shipped:* mn20 at 5 s is the best step up, but it
-       breaks the budget: 1.3% of a core at the fast cadence (the
-       governor would stretch it), 120 MB RSS against 60, and 73 MB on
-       disk. mn40 costs 65 ms.
+     - *Why mn20 isn't the default:* mn20 at 5 s is the best step up, but
+       it breaks the budget: 1.3% of a core at the fast cadence (the
+       governor would stretch it), 120 MB RSS against 60, and 76 MB on
+       disk. It ships as the Balanced choice (phase 8) instead.
+     - *With the CPU limit pacing the runs* (`ramkolfx-detect-score
+       --run-ms N`, 2026-11-30). The table above runs every model at the
+       unstretched cadence; the daemon stretches it to stay under 1% of a
+       core. "Average PC" assumes 2.5 times the dev machine's time per
+       run:
+
+       | Model | Dev machine | Right of 97 | Genre clips, of 77 | Average PC | Right of 97 | Genre clips |
+       |---|---|---|---|---|---|---|
+       | mn10 (Fast) | 14 ms | 71 | 58 | 35 ms | 69 | 56 |
+       | mn20 (Balanced) | 26 ms | 72 | 58 | 65 ms | 74 | 60 |
+       | mn40 (Accurate) | 70 ms | 77 | 62 | 175 ms | gives up: steps down to Balanced | |
+
+       - *Balanced paced:* on the dev machine it runs every 2.6 s instead
+         of 2 s and loses its lead on genres (58 against Fast's 58), so
+         the unpaced 76 is partly luck in where the windows fall.
+       - *Accurate paced:* 77, with Blues 3 of 7 (Fast 1), R&B 6 and
+         Acoustic 7. The genre gain is about 4 clips: real but small,
+         and close to the noise.
      - *int8 (static, QDQ, front end left in fp32) is unreliable:*
        - mn20 at 5 s: 77 right, 19.6 ms.
        - mn40: 59 right.
@@ -711,7 +747,8 @@ that can show whether a change helps.
        sentences break it. Now only the window's last 3 s must be sound
        (`ContentDetectorTuning::MinAudibleMs`).
    - *Still open:*
-     - mn20 at 5 s, if the budget can grow.
+     - Accurate on a GPU (CUDA or OpenVINO): not measured yet; the dev
+       machine's ONNX Runtime is CPU-only.
      - A music-tagging model with a permissive licence.
      - More licence-clean training data (Jamendo's API needs a key).
 10. **More genres** (Latin, Country split from Acoustic, Ambient/New-age,

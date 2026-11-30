@@ -36,6 +36,10 @@ ramkolfx_add_test(desktop_exec_tests)
 target_sources(desktop_exec_tests PRIVATE ${PROJECT_SOURCE_DIR}/gui/src/desktop_exec.cpp)
 target_include_directories(desktop_exec_tests PRIVATE ${PROJECT_SOURCE_DIR}/gui/src)
 
+# Ring buffer, FFT convolution bank, biquad and key-value parsing edge cases.
+ramkolfx_add_test(dsp_tests ramkolfx_presets ramkolfx_kissfft)
+target_sources(dsp_tests PRIVATE ${PROJECT_SOURCE_DIR}/daemon/src/dsp/partitioned_convolver.cpp)
+
 # End-to-end client against a live daemon + PipeWire - not a ctest test and
 # not built by default; tests/e2e/run.sh builds and drives it.
 add_executable(ramkolfx_e2e EXCLUDE_FROM_ALL e2e/e2e_client.cpp)

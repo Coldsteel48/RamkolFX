@@ -13,7 +13,7 @@ namespace ramkolfx
 
 HwEqStage::HwEqStage(const std::array<EqBand, MaxEqBands>& InitialBands, float InSampleRate)
     : SampleRate(InSampleRate),
-      Slot(std::make_shared<GraphicEqFilter>(InitialBands, SampleRate),
+      Slot(std::make_unique<GraphicEqFilter>(InitialBands, SampleRate),
            static_cast<uint32>(0.05f * InSampleRate), // ~50ms crossfade
            ChannelsPerFrame)
 {
@@ -21,7 +21,7 @@ HwEqStage::HwEqStage(const std::array<EqBand, MaxEqBands>& InitialBands, float I
 
 void HwEqStage::SetBands(const std::array<EqBand, MaxEqBands>& Bands)
 {
-    Slot.Publish(std::make_shared<GraphicEqFilter>(Bands, SampleRate));
+    Slot.Publish(std::make_unique<GraphicEqFilter>(Bands, SampleRate));
 }
 
 void HwEqStage::CollectGarbage()

@@ -36,13 +36,20 @@ constexpr float MaxInternalGain = 20.0f;
 BassEnhancerFilter::BassEnhancerFilter(const BassEnhancerSettings& Settings, float SampleRate)
     : bEnabled(Settings.bEnabled),
       Drive(MinInternalGain *
-            std::pow(MaxInternalGain / MinInternalGain, std::clamp(Settings.Drive, 0.0f, 1.0f))),
-      Mix(Settings.Mix)
+            std::pow(MaxInternalGain / MinInternalGain,
+                     std::isfinite(Settings.Drive) ? std::clamp(Settings.Drive, 0.0f, 1.0f) : 0.0f)),
+      Mix(std::isfinite(Settings.Mix) ? Settings.Mix : 0.0f)
 {
     TanhDrive = std::tanh(Drive);
     LowPass.SetCoefficients(EqFilterType::LowPass, Settings.CutoffHz, 0.0f, BassEnhancerFilterQ, SampleRate);
     HighPass.SetCoefficients(EqFilterType::HighPass, Settings.CutoffHz, 0.0f, BassEnhancerFilterQ,
                               SampleRate);
+}
+
+void BassEnhancerFilter::InheritState(const BassEnhancerFilter& Previous)
+{
+    LowPass.CopyStateFrom(Previous.LowPass);
+    HighPass.CopyStateFrom(Previous.HighPass);
 }
 
 void BassEnhancerFilter::Process(const float* Input, uint32 InputChannels, float* Output,

@@ -1932,7 +1932,7 @@ void App::DrawAutoDetectCard()
         RefreshAutoDetectReport();
     }
 
-    // Where it runs. GPU only when asked for: for a model this small, the
+    // Where it runs. GPU only when asked for: for the small models, the
     // transfer and wake-up overhead costs more than it saves.
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Run detection on");
@@ -1953,17 +1953,80 @@ void App::DrawAutoDetectCard()
             }
             if (i == static_cast<size_t>(InferenceDevice::Gpu) && ImGui::IsItemHovered())
             {
-                ImGui::SetTooltip("Rarely worth it: the model is tiny, and keeping a GPU awake for it costs "
-                                  "more power than running it on the CPU");
+                ImGui::SetTooltip("Worth it for the Accurate model. For Fast and Balanced, keeping a GPU awake "
+                                  "costs more power\nthan running them on the CPU");
             }
         }
         ImGui::EndCombo();
     }
     ImGui::EndDisabled();
+
+    // Which model: bigger ones tell genres apart better, at more CPU and
+    // memory per run.
     ImGui::SameLine();
+    ImGui::TextUnformatted("Model");
+    ImGui::SameLine();
+    const bool bDaemonKnowsModels = bDaemonKnowsAutoDetect && LastStatus.bHasAutoDetectModel;
+    const char* ChosenLabel = AutoDetectModelLabel(LastStatus.ChosenModel);
+    ImGui::BeginDisabled(!bDaemonKnowsModels);
+    ImGui::SetNextItemWidth(110.0f * DpiScale);
+    if (ImGui::BeginCombo("##auto_detect_model", ChosenLabel ? ChosenLabel : "?"))
+    {
+        static const char* ModelTooltips[] = {
+            "Smallest and quickest: about 14 ms per run on a fast desktop CPU, 50 MB of memory.\n"
+            "Weakest at telling genres apart.",
+            "Better at genres: about 26 ms per run on a fast desktop CPU, 120 MB of memory.\n"
+            "On an older PC it checks less often.",
+            "Best at genres: about 70 ms per run on a fast desktop CPU, 340 MB of memory.\n"
+            "Meant for a GPU: too slow for many CPUs, where it falls back to Balanced."};
+        for (size_t i = 0; i < static_cast<size_t>(AutoDetectModel::Count); ++i)
+        {
+            const auto Model = static_cast<AutoDetectModel>(i);
+            const bool bInstalled = (LastStatus.AutoDetectModelsInstalled & AutoDetectModelBit(Model)) != 0;
+            ImGui::BeginDisabled(!bInstalled);
+            if (ImGui::Selectable(AutoDetectModelLabel(Model), Model == LastStatus.ChosenModel))
+            {
+                Apply(Client.SetAutoDetectModel(Model));
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            {
+                const char* Missing = Model == AutoDetectModel::Accurate
+                                          ? "\n\nNot installed: it comes as a separate package, "
+                                            "ramkolfx-model-accurate"
+                                          : "\n\nNot installed";
+                ImGui::SetTooltip("%s%s", ModelTooltips[i], bInstalled ? "" : Missing);
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    if (!bDaemonKnowsModels && bDaemonKnowsAutoDetect && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    {
+        ImGui::SetTooltip("The running daemon is too old to choose a model");
+    }
+
+    ImGui::SameLine();
+    const bool bModelStandIn = bDaemonKnowsModels && !LastStatus.InferenceDeviceLabel.empty() &&
+                               LastStatus.RunningModel != LastStatus.ChosenModel;
     if (bUnavailable)
     {
         ImGui::TextColored(palette::WarningV4, "%s", AutoDetectUnavailableReason());
+    }
+    else if (bModelStandIn)
+    {
+        const bool bChosenInstalled =
+            (LastStatus.AutoDetectModelsInstalled & AutoDetectModelBit(LastStatus.ChosenModel)) != 0;
+        const char* Running = AutoDetectModelLabel(LastStatus.RunningModel);
+        ImGui::TextColored(palette::WarningV4, "%s %s: running %s", ChosenLabel ? ChosenLabel : "?",
+                           bChosenInstalled ? "is too slow here" : "isn't installed", Running ? Running : "?");
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip(bChosenInstalled ? "It can't stay under the CPU limit on this device. Running on a "
+                                                 "GPU, or a higher CPU limit,\nmay let it run: changing either "
+                                                 "tries it again."
+                                               : "Install it, then pick it again.");
+        }
     }
     else if (!LastStatus.InferenceDeviceLabel.empty() && AutoDetectReport.Runs > 0)
     {

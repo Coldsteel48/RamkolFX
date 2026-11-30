@@ -97,6 +97,26 @@ TEST(UnknownAutoDetectDeviceFallsBackToAuto)
     CHECK(Out->AutoDetectDevice == InferenceDevice::Auto);
 }
 
+TEST(AutoDetectModelRoundTripsAndDefaultsToFast)
+{
+    TempPath Path;
+    PersistedSettings In;
+    In.DetectModel = AutoDetectModel::Accurate;
+    const SettingsStore Store(Path.Get());
+    Store.Save(In);
+    auto Out = Store.Load();
+    REQUIRE(Out);
+    CHECK(Out->DetectModel == AutoDetectModel::Accurate);
+
+    {
+        std::ofstream File(Path.Get());
+        File << "mode=0\nauto_detect.model=huge\n";
+    }
+    Out = Store.Load();
+    REQUIRE(Out);
+    CHECK(Out->DetectModel == AutoDetectModel::Fast);
+}
+
 TEST(PlaybackPriorityRoundTripsAndDefaultsToGameFirst)
 {
     TempPath Path;

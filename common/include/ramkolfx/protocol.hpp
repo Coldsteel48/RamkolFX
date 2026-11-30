@@ -71,6 +71,7 @@ enum class Opcode : uint8
     SetAutoDetectTiming = 0x1F, // [AutoDetectTiming: AutoDetectTimingWireSize]
     GetChannelLevels = 0x20,
     SetPlaybackPriority = 0x21, // [PlaybackPriority:1] (docs/playback-priority-plan.md)
+    SetAutoDetectModel = 0x22,  // [AutoDetectModel:1]
     // Responses
     StatusResponse = 0x81,
     ErrorResponse = 0x82,
@@ -269,6 +270,32 @@ enum class InferenceDevice : uint8
 const char* InferenceDeviceKey(InferenceDevice Device);
 std::optional<InferenceDevice> InferenceDeviceFromKey(const std::string& Key);
 
+// Which classifier Auto-detect runs (settings: auto_detect.model): a
+// bigger model tells genres apart better, but costs more CPU and memory
+// per run. The packages ship Fast and Balanced; Accurate is a separate
+// package. A model that isn't installed, or is too slow for the CPU
+// budget on this machine, gives way to the next smaller one. Sent as one
+// byte, so new values go before Count.
+enum class AutoDetectModel : uint8
+{
+    Fast = 0,     // EfficientAT mn10_as
+    Balanced = 1, // mn20_as
+    Accurate = 2, // mn40_as
+    Count,
+};
+
+// Bit (1 << model) of a set of models, such as Status::AutoDetectModelsInstalled.
+inline constexpr uint8 AutoDetectModelBit(AutoDetectModel Model)
+{
+    return static_cast<uint8>(1u << static_cast<uint8>(Model));
+}
+
+// Short name for the GUI ("Balanced"), and the settings-file key
+// ("balanced"); nullptr / nullopt for a value this build doesn't know.
+const char* AutoDetectModelLabel(AutoDetectModel Model);
+const char* AutoDetectModelKey(AutoDetectModel Model);
+std::optional<AutoDetectModel> AutoDetectModelFromKey(const std::string& Key);
+
 // How quickly Auto-detect reacts, against how steady it is and what it
 // costs (settings: auto_detect.*). The daemon derives its smoothing,
 // confirm/dwell and inference cadence from these four; see
@@ -369,6 +396,7 @@ struct Command
     InferenceDevice DeviceValue = InferenceDevice::Auto; // valid when CommandOpcode == SetAutoDetectDevice
     AutoDetectTiming Timing;      // valid when CommandOpcode == SetAutoDetectTiming (not yet clamped)
     PlaybackPriority PriorityValue = PlaybackPriority::GameFirst; // valid when CommandOpcode == SetPlaybackPriority
+    AutoDetectModel ModelValue = AutoDetectModel::Fast; // valid when CommandOpcode == SetAutoDetectModel
 };
 
 enum class EqPresetSource : uint8
@@ -473,6 +501,18 @@ struct Status
     std::string ContestWinnerApp;
     bool bContestWinnerIsGame = false;
     std::vector<std::string> WaitingApps;
+
+    // Auto-detect's model (SetAutoDetectModel): the one chosen, the one
+    // running (it differs when the chosen one isn't installed or was too
+    // slow here; meaningful only while InferenceDeviceLabel is set), and
+    // which are installed (AutoDetectModelBit set). Decoded only if
+    // present: bHasAutoDetectModel false means a daemon that predates it
+    // and would refuse SetAutoDetectModel. Values this build doesn't know
+    // are kept as sent.
+    bool bHasAutoDetectModel = false;
+    AutoDetectModel ChosenModel = AutoDetectModel::Fast;
+    AutoDetectModel RunningModel = AutoDetectModel::Fast;
+    uint8 AutoDetectModelsInstalled = 0;
 };
 
 // Per-channel activity of the 7.1 signal entering the spatializer, for the
@@ -741,6 +781,7 @@ std::vector<uint8> EncodeBindDeviceAutoDetectRequest(const std::string& DeviceNa
 std::vector<uint8> EncodeBindDetectedClassRequest(DetectedClass Class, const std::string& PresetName);
 std::vector<uint8> EncodeGetDetectedClassesRequest();
 std::vector<uint8> EncodeSetAutoDetectDeviceRequest(InferenceDevice Device);
+std::vector<uint8> EncodeSetAutoDetectModelRequest(AutoDetectModel Model);
 std::vector<uint8> EncodeSetAutoDetectTimingRequest(const AutoDetectTiming& Timing);
 std::vector<uint8> EncodeSetPlaybackPriorityRequest(PlaybackPriority Priority);
 std::vector<uint8> EncodeGetChannelLevelsRequest();

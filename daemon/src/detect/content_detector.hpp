@@ -67,6 +67,8 @@ struct DetectorStats
     AutoDetectAvailability Availability = AutoDetectAvailability::Ok;
     bool bLoaded = false;
     std::string DeviceLabel; // "" until loaded
+    AutoDetectModel Model = AutoDetectModel::Fast; // the one loaded, when bLoaded
+    uint8_t InstalledModels = 0; // AutoDetectModelBit set, as last looked
     int64_t P50Us = 0;       // inference CPU time per run, recent runs
     int64_t P95Us = 0;
     float DutyCycle = 0.0f;  // at the current cadence
@@ -122,16 +124,26 @@ public:
     // and a Failed/TooSlow verdict is forgotten (the new device may do).
     void SetDevice(InferenceDevice Device);
 
+    // Changes the model to run. The classifier is rebuilt on next use
+    // (also when unchanged: a re-pick reads a replaced file, and retries a
+    // model that was too slow), and a Failed/TooSlow verdict is forgotten.
+    // A chosen model that isn't installed gives way to the next smaller
+    // one; one too slow for the CPU budget here steps down to the next
+    // smaller one rather than stopping detection (PickDetectModel).
+    void SetModel(AutoDetectModel Model);
+
     // Changes the inference cadence and CPU budget (Tuning.Scheduler is
     // only the initial one); the next run is rescheduled at the new
-    // cadence. A TooSlow verdict is forgotten: the new budget may do.
+    // cadence. A TooSlow verdict, or a step down to a smaller model, is
+    // forgotten: the new budget may do.
     void SetCadence(const SchedulerTuning& Cadence);
 
     // Re-probes the runtime and model files if a probe is what the
     // current availability rests on (no load tried yet, or none since
     // they went missing) - so installing ONNX Runtime while the daemon
     // runs enables Auto-detect. Load-time verdicts (Failed, TooSlow) stay
-    // until SetDevice().
+    // until SetDevice() or SetModel(). Which models are installed is
+    // looked at again either way.
     void RefreshAvailability();
 
     // Whether Auto bindings should resolve.
@@ -149,10 +161,16 @@ private:
     // it while working.
     void Step(std::unique_lock<std::mutex>& Lock);
     bool LoadClassifier(std::unique_lock<std::mutex>& Lock, InferenceDevice Device);
+    // Forgets a step down to a smaller model (Mutex held); true if one
+    // was in effect.
+    bool ResetModelCeiling();
     // bKeepTap: the worker goes on draining the tap (paused, tracking
     // silence), so it stays on through the teardown - no audio lost.
     void Unload(std::unique_lock<std::mutex>& Lock, bool bKeepTap = false);
     void PushEvent(const DetectionEvent& Event); // Mutex held
+
+    static constexpr AutoDetectModel LargestModel =
+        static_cast<AutoDetectModel>(static_cast<uint8_t>(AutoDetectModel::Count) - 1);
 
     const ClassifierBackend Backend;
     const ContentDetectorTuning Tuning;
@@ -175,7 +193,12 @@ private:
     uint64_t SpellGeneration = 0; // bumped when a fresh spell must start
     int64_t InactiveSinceMs = 0;
     InferenceDevice Device = InferenceDevice::Auto;
-    bool bDeviceChanged = false;
+    AutoDetectModel ChosenModel = AutoDetectModel::Fast;
+    // Lowered below the largest model when one proved too slow here.
+    AutoDetectModel ModelCeiling = LargestModel;
+    AutoDetectModel LoadedModel = AutoDetectModel::Fast; // valid while DeviceLabel is set
+    uint8_t InstalledModels = 0;
+    bool bDeviceChanged = false; // device or model: rebuild the classifier
     bool bCadenceChanged = false; // SetCadence since the last Step
     AutoDetectAvailability CurrentAvailability = AutoDetectAvailability::Ok;
     bool bVerdictFromLoad = false; // CurrentAvailability came from a load, not a probe

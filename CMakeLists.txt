@@ -57,7 +57,16 @@ endif()
 if(RAMKOLFX_INSTALL_MODEL_DATA)
     install(DIRECTORY data/models/
             DESTINATION ${CMAKE_INSTALL_DATADIR}/ramkolfx/models
-            COMPONENT ramkolfx)
+            COMPONENT ramkolfx
+            PATTERN "audio_classifier_accurate.onnx" EXCLUDE)
+    # The Accurate model (~280 MB) is too big for the repository and the
+    # main package: tools/model/fetch_accurate_model.sh downloads it into
+    # data/models, and packages ship it on its own (ramkolfx-model-accurate,
+    # see data/models/README.md). A plain `cmake --install` installs it too
+    # if it was fetched.
+    install(FILES data/models/audio_classifier_accurate.onnx
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/ramkolfx/models
+            COMPONENT model_accurate OPTIONAL)
 endif()
 configure_file(packaging/common/ramkolfxd.service.in
                ${CMAKE_CURRENT_BINARY_DIR}/ramkolfxd.service @ONLY)

@@ -14,7 +14,7 @@ namespace ramkolfx
 HrtfDeck::HrtfDeck(const SpeakerLayout& InLayout, HrtfSourceKind Kind, const std::string& SofaPath,
                    float InSampleRate, bool bInitialNearFieldEnabled)
     : Layout(InLayout), SampleRate(InSampleRate), bNearFieldEnabled(bInitialNearFieldEnabled),
-      Slot(std::make_shared<BinauralStage>(Layout, Kind, SofaPath, SampleRate, bInitialNearFieldEnabled),
+      Slot(std::make_unique<BinauralStage>(Layout, Kind, SofaPath, SampleRate, bInitialNearFieldEnabled),
            static_cast<uint32>(0.05f * InSampleRate), // ~50ms crossfade
            ChannelsPerFrame)
 {
@@ -25,7 +25,7 @@ void HrtfDeck::SwitchTo(HrtfSourceKind Kind, const std::string& SofaPath)
     // Building a BinauralStage does real work (SOFA parse, convolver FFT
     // setup) - deliberately done here, off the realtime thread, before
     // anything realtime-visible changes.
-    Slot.Publish(std::make_shared<BinauralStage>(Layout, Kind, SofaPath, SampleRate,
+    Slot.Publish(std::make_unique<BinauralStage>(Layout, Kind, SofaPath, SampleRate,
                                                   bNearFieldEnabled.load(std::memory_order_relaxed)));
 }
 

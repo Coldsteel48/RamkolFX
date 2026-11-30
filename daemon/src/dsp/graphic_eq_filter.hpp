@@ -42,6 +42,11 @@ public:
     void Process(const float* Input, uint32 InputChannels, float* Output, uint32 OutputChannels,
                  uint32 Frames);
 
+    // Called by CrossfadingSlot on the audio thread when this filter
+    // replaces `Previous`: carries the biquads' delay state over so a
+    // retuned curve doesn't start from silence (see CrossfadingSlot).
+    void InheritState(const GraphicEqFilter& Previous);
+
 private:
     std::array<Biquad, MaxEqBands> Left;
     std::array<Biquad, MaxEqBands> Right;

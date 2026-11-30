@@ -61,7 +61,7 @@ bool ControlClient::Connect()
     const std::string SocketPath = DefaultControlSocketPath();
     sockaddr_un Addr{};
     Addr.sun_family = AF_UNIX;
-    if (SocketPath.size() >= sizeof(Addr.sun_path))
+    if (SocketPath.empty() || SocketPath.size() >= sizeof(Addr.sun_path)) // empty: no safe directory, see DefaultControlSocketPath
     {
         Disconnect();
         return false;
@@ -283,6 +283,11 @@ std::optional<Status> ControlClient::BindDetectedClass(DetectedClass Class, cons
 std::optional<Status> ControlClient::SetAutoDetectDevice(InferenceDevice Device)
 {
     return SendStatusRequest(EncodeSetAutoDetectDeviceRequest(Device));
+}
+
+std::optional<Status> ControlClient::SetAutoDetectModel(AutoDetectModel Model)
+{
+    return SendStatusRequest(EncodeSetAutoDetectModelRequest(Model));
 }
 
 std::optional<Status> ControlClient::SetAutoDetectTiming(const AutoDetectTiming& Timing)

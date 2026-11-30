@@ -37,6 +37,9 @@ public:
     void Process(const float* Input, uint32 InputChannels, float* Output, uint32 OutputChannels,
                  uint32 Frames);
 
+    // See GraphicEqFilter::InheritState.
+    void InheritState(const BassEnhancerFilter& Previous);
+
 private:
     bool bEnabled;
     float Drive; // internal waveshaper gain, mapped from Settings.Drive's 0..1 wire range - see .cpp

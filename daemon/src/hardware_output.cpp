@@ -8,6 +8,8 @@
 
 #include "hardware_output.hpp"
 
+#include "ramkolfx/denormals.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -109,6 +111,7 @@ bool HardwareOutput::Start()
 
 bool HardwareOutput::SetTargetNode(std::string NewTargetNodeName)
 {
+    std::string PreviousTargetNodeName;
     {
         std::lock_guard<std::mutex> Lock(TargetMutex);
         if (NewTargetNodeName == TargetNodeName)
@@ -121,6 +124,7 @@ bool HardwareOutput::SetTargetNode(std::string NewTargetNodeName)
             TargetNodeName = std::move(NewTargetNodeName);
             return true;
         }
+        PreviousTargetNodeName = TargetNodeName;
         TargetNodeName = std::move(NewTargetNodeName);
     }
 
@@ -146,7 +150,21 @@ bool HardwareOutput::SetTargetNode(std::string NewTargetNodeName)
     // (ControlServer's client thread) needs the result before it can
     // reply, so there's no reason to make this async.
     pw_loop_invoke(Loop, InvokeFunc, 0, nullptr, 0, true, &Context);
-    return Context.bSuccess;
+    if (!Context.bSuccess)
+    {
+        // The reconnect failed, so the stream is no longer on the new node;
+        // don't leave the recorded target claiming it is (GetTargetNodeName
+        // feeds the status the GUI shows and settings.conf). Best-effort
+        // return to the previous node.
+        {
+            std::lock_guard<std::mutex> Lock(TargetMutex);
+            TargetNodeName = std::move(PreviousTargetNodeName);
+        }
+        Context.bSuccess = false;
+        pw_loop_invoke(Loop, InvokeFunc, 0, nullptr, 0, true, &Context);
+        return false;
+    }
+    return true;
 }
 
 bool HardwareOutput::ReconnectOnLoopThread()
@@ -210,6 +228,8 @@ bool HardwareOutput::ConnectStream()
 
 void HardwareOutput::HandleProcess()
 {
+    EnableFlushDenormalsOnThisThread();
+
     pw_buffer* PwBuffer = pw_stream_dequeue_buffer(Stream);
     if (!PwBuffer)
     {

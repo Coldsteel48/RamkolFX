@@ -35,6 +35,15 @@ GraphicEqFilter::GraphicEqFilter(const std::array<EqBand, MaxEqBands>& Bands, fl
     }
 }
 
+void GraphicEqFilter::InheritState(const GraphicEqFilter& Previous)
+{
+    for (size_t i = 0; i < MaxEqBands; ++i)
+    {
+        Left[i].CopyStateFrom(Previous.Left[i]);
+        Right[i].CopyStateFrom(Previous.Right[i]);
+    }
+}
+
 void GraphicEqFilter::Process(const float* Input, uint32 InputChannels, float* Output,
                                uint32 OutputChannels, uint32 Frames)
 {

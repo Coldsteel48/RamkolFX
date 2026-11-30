@@ -20,8 +20,17 @@ void Biquad::SetCoefficients(EqFilterType FilterType, float FrequencyHz, float G
 {
     // Keep w0 safely inside (0, pi) and alpha finite regardless of what a
     // GUI slider or a malformed-but-in-range wire value sends.
-    const float Frequency = std::clamp(FrequencyHz, 1.0f, SampleRate * 0.49f);
-    const float ClampedQ = std::max(Q, 0.05f);
+    // std::clamp and std::max pass NaN through, and an unbounded gain
+    // overflows pow() to Inf; either makes the coefficients non-finite and
+    // the filter's delay state then stays NaN for good. Fall back to
+    // neutral values for non-finite input and bound the gain.
+    constexpr float MaxGainDb = 60.0f;
+    const float SafeFrequency = std::isfinite(FrequencyHz) ? FrequencyHz : 1000.0f;
+    const float SafeQ = std::isfinite(Q) ? Q : 1.0f;
+    GainDb = std::isfinite(GainDb) ? std::clamp(GainDb, -MaxGainDb, MaxGainDb) : 0.0f;
+
+    const float Frequency = std::clamp(SafeFrequency, 1.0f, SampleRate * 0.49f);
+    const float ClampedQ = std::max(SafeQ, 0.05f);
 
     const float W0 = 2.0f * std::numbers::pi_v<float> * Frequency / SampleRate;
     const float CosW0 = std::cos(W0);

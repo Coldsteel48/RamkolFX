@@ -855,24 +855,61 @@ ClassifierLoadResult LoadForPolicy(const ClassifierModelPaths& Paths, InferenceD
 
 } // namespace
 
-ClassifierModelPaths DefaultClassifierModelPaths()
+ClassifierModelPaths DefaultClassifierModelPaths(AutoDetectModel Model)
 {
     const char* Override = std::getenv("RAMKOLFX_MODEL_DIR");
-    const std::string Dir = Override && *Override ? Override : RAMKOLFX_MODEL_DIR;
-    return {Dir + "/audio_classifier.onnx", Dir + "/audio_classifier.int8.onnx"};
+    const std::string Base = std::string(Override && *Override ? Override : RAMKOLFX_MODEL_DIR) + "/audio_classifier";
+    std::string Suffix;
+    switch (Model)
+    {
+    case AutoDetectModel::Balanced:
+        Suffix = "_balanced";
+        break;
+    case AutoDetectModel::Accurate:
+        Suffix = "_accurate";
+        break;
+    default:
+        break;
+    }
+    return {Base + Suffix + ".onnx", Base + Suffix + ".int8.onnx"};
 }
 
-ClassifierBackend MakeOnnxClassifierBackend(ClassifierModelPaths Paths)
+ClassifierModelSet DefaultClassifierModelSet()
 {
+    ClassifierModelSet Set;
+    for (size_t i = 0; i < Set.size(); ++i)
+    {
+        Set[i] = DefaultClassifierModelPaths(static_cast<AutoDetectModel>(i));
+    }
+    return Set;
+}
+
+ClassifierBackend MakeOnnxClassifierBackend(ClassifierModelSet Models)
+{
+    const auto Installed = [Models] {
+        uint8_t Bits = 0;
+        for (size_t i = 0; i < Models.size(); ++i)
+        {
+            if (!Models[i].Model.empty() && FileExists(Models[i].Model))
+            {
+                Bits |= AutoDetectModelBit(static_cast<AutoDetectModel>(i));
+            }
+        }
+        return Bits;
+    };
     ClassifierBackend Backend;
-    Backend.Probe = [Paths] {
+    Backend.Probe = [Installed] {
         if (!RuntimeLooksInstalled())
         {
             return AutoDetectAvailability::NoRuntime;
         }
-        return FileExists(Paths.Model) ? AutoDetectAvailability::Ok : AutoDetectAvailability::NoModel;
+        return Installed() != 0 ? AutoDetectAvailability::Ok : AutoDetectAvailability::NoModel;
     };
-    Backend.Load = [Paths](InferenceDevice Device) { return LoadForPolicy(Paths, Device); };
+    Backend.InstalledModels = Installed;
+    Backend.Load = [Models](InferenceDevice Device, AutoDetectModel Model) {
+        const auto Index = static_cast<size_t>(Model);
+        return LoadForPolicy(Index < Models.size() ? Models[Index] : ClassifierModelPaths{}, Device);
+    };
     return Backend;
 }
 

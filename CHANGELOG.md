@@ -7,6 +7,38 @@ follows [Semantic Versioning](https://semver.org/) — see
 
 ## [Unreleased]
 
+### Added
+
+- **A choice of Auto-detect model.** Auto-detect's card has a new Model
+  setting: Fast (the model so far, and the default), Balanced or
+  Accurate. Bigger models tell genres apart a little better but cost more
+  CPU and memory. On a test set of 97 clips, Fast gets 71 right,
+  Balanced 72-76 and Accurate 77-78.
+  - *Balanced* ships with RamkolFX (76 MB).
+  - *Accurate* is a separate ~280 MB download, meant for a GPU: the
+    `ramkolfx-model-accurate` package on Arch, or
+    `tools/model/fetch_accurate_model.sh` for a source build.
+  - *Too slow?* A model that can't stay under the CPU limit switches to
+    the next smaller one instead of switching detection off, and the GUI
+    says so. A model that isn't installed does the same.
+  - *Picking a model again* reloads its file, so a replaced model no
+    longer needs a daemon restart.
+- **`ramkolfx-detect-score --run-ms N`** (for developers) paces the
+  runs the way the CPU limit would on a slower machine.
+- **`install_dev_service.sh`** (for developers) starts a source build's
+  daemon at login as the `ramkolfxd` systemd user service.
+
+### Fixed
+
+- **No more CPU spikes during silence.** Filter state decaying towards
+  zero no longer slows down the audio thread on x86.
+- **Smoother EQ and preset changes.** A changed EQ or bass filter keeps
+  the previous one's state instead of starting from silence.
+- **Sturdier audio path.** The audio thread no longer frees memory when a
+  crossfade completes; convolution works with any buffer size; a `nan` or
+  `inf` in a settings file no longer silences the output; a failed move to
+  another output device no longer leaves the GUI showing the wrong one.
+
 ## [0.4.1] - 2026-11-20
 
 ### Changed

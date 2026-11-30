@@ -123,6 +123,10 @@ std::optional<PersistedSettings> SettingsStore::Load() const
     {
         Result.AutoDetectDevice = *Device;
     }
+    if (const auto Model = AutoDetectModelFromKey(File->GetString("auto_detect.model", "")))
+    {
+        Result.DetectModel = *Model;
+    }
     // Clamped, so a hand-edited value can't stall or spin detection.
     const AutoDetectTiming Defaults;
     AutoDetectTiming Timing;
@@ -169,6 +173,10 @@ void SettingsStore::Save(const PersistedSettings& InSettings) const
     if (const char* DeviceKey = InferenceDeviceKey(InSettings.AutoDetectDevice))
     {
         Out << "auto_detect.device=" << DeviceKey << "\n";
+    }
+    if (const char* ModelKey = AutoDetectModelKey(InSettings.DetectModel))
+    {
+        Out << "auto_detect.model=" << ModelKey << "\n";
     }
     Out << "auto_detect.check_every_ms=" << InSettings.DetectTiming.CheckEveryMs << "\n";
     Out << "auto_detect.switch_after_ms=" << InSettings.DetectTiming.SwitchAfterMs << "\n";

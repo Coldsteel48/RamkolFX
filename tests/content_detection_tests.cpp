@@ -592,3 +592,29 @@ TEST(PercentilesOverRecentRuns)
 }
 
 RAMKOLFX_TEST_MAIN()
+
+TEST(PickDetectModelPrefersTheChoiceThenSmaller)
+{
+    constexpr uint8_t Fast = AutoDetectModelBit(AutoDetectModel::Fast);
+    constexpr uint8_t Balanced = AutoDetectModelBit(AutoDetectModel::Balanced);
+    constexpr uint8_t Accurate = AutoDetectModelBit(AutoDetectModel::Accurate);
+    constexpr uint8_t All = Fast | Balanced | Accurate;
+    constexpr auto Top = AutoDetectModel::Accurate;
+
+    CHECK(PickDetectModel(AutoDetectModel::Balanced, Top, All) == AutoDetectModel::Balanced);
+    CHECK(PickDetectModel(AutoDetectModel::Fast, Top, All) == AutoDetectModel::Fast);
+    // Not installed: the next smaller one.
+    CHECK(PickDetectModel(AutoDetectModel::Accurate, Top, Fast | Balanced) == AutoDetectModel::Balanced);
+    CHECK(PickDetectModel(AutoDetectModel::Accurate, Top, Fast) == AutoDetectModel::Fast);
+    // Too slow here: the ceiling holds it down.
+    CHECK(PickDetectModel(AutoDetectModel::Accurate, AutoDetectModel::Balanced, All) == AutoDetectModel::Balanced);
+    CHECK(PickDetectModel(AutoDetectModel::Accurate, AutoDetectModel::Fast, All) == AutoDetectModel::Fast);
+    CHECK(PickDetectModel(AutoDetectModel::Accurate, AutoDetectModel::Fast, Balanced | Accurate) == std::nullopt);
+    // Only bigger ones installed, and none proved too slow: the smallest.
+    CHECK(PickDetectModel(AutoDetectModel::Fast, Top, Balanced | Accurate) == AutoDetectModel::Balanced);
+    // ... but not once it proved too slow.
+    CHECK(PickDetectModel(AutoDetectModel::Fast, AutoDetectModel::Fast, Balanced | Accurate) == std::nullopt);
+    CHECK(PickDetectModel(AutoDetectModel::Fast, Top, 0) == std::nullopt);
+    // A model this build doesn't know counts as the biggest it does.
+    CHECK(PickDetectModel(AutoDetectModel::Count, AutoDetectModel::Count, All) == AutoDetectModel::Accurate);
+}

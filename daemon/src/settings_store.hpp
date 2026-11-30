@@ -72,6 +72,8 @@ struct PersistedSettings
 
     // Where Auto-detect's classifier runs (SetAutoDetectDevice).
     InferenceDevice AutoDetectDevice = InferenceDevice::Auto;
+    // Which classifier Auto-detect runs (SetAutoDetectModel).
+    AutoDetectModel DetectModel = AutoDetectModel::Fast;
     // How quickly Auto-detect reacts (SetAutoDetectTiming), clamped.
     AutoDetectTiming DetectTiming;
     // Who wins when a game and another bound app play at once

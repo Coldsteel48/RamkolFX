@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -367,6 +368,14 @@ private:
     bool bGaveUp = false;
     std::array<int64_t, HistorySize> History{};
 };
+
+// The model the detector should load: the chosen one, or if that isn't
+// installed (Installed: AutoDetectModelBit set), the next smaller one that
+// is. With nothing at or below the choice installed, the smallest bigger
+// one (a package that ships only a bigger one). Never above Ceiling, which
+// drops below a model once it proved too slow on this machine; nullopt
+// when nothing under it is installed.
+std::optional<AutoDetectModel> PickDetectModel(AutoDetectModel Chosen, AutoDetectModel Ceiling, uint8_t Installed);
 
 // The user-facing AutoDetectTiming (clamped first), as smoother and
 // scheduler settings. The defaults map to the defaults above.

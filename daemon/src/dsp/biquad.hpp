@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <cmath>
+
 #include "ramkolfx/protocol.hpp"
 #include "ramkolfx/types.hpp"
 
@@ -34,6 +36,16 @@ public:
 
     // Filters one sample. Realtime-safe: no allocation, no branching beyond
     // the arithmetic itself.
+    // Copies only the delay state (not the coefficients), so a filter that
+    // replaces another keeps its history instead of starting from silence.
+    // A non-finite state (a NaN that got into the signal) isn't carried
+    // over, so swapping filters still clears it.
+    void CopyStateFrom(const Biquad& Other)
+    {
+        Z1 = std::isfinite(Other.Z1) ? Other.Z1 : 0.0f;
+        Z2 = std::isfinite(Other.Z2) ? Other.Z2 : 0.0f;
+    }
+
     float ProcessSample(float In)
     {
         const float Out = B0 * In + Z1;

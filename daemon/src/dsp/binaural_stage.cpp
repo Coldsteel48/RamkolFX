@@ -79,16 +79,17 @@ BinauralStage::BinauralStage(const SpeakerLayout& InLayout, HrtfSourceKind Kind,
     {
         // Pure computation, can't fail to "load" the way a SOFA file can.
         bHrtfLoaded = true;
+        std::vector<std::vector<float>> LeftTaps(VirtualSpeakerCount);
+        std::vector<std::vector<float>> RightTaps(VirtualSpeakerCount);
         for (uint32 k = 0; k < VirtualSpeakerCount; ++k)
         {
             const float AzimuthDegrees = static_cast<float>(k) * (360.0f / VirtualSpeakerCount);
             const HrtfFilter Filter = ComputeSphericalHeadFilter(AzimuthDegrees, 0.0f, SampleRate);
 
-            const std::vector<float> DelayedLeft = BuildDelayedFilter(Filter.Left, Filter.DelayLeftSamples);
-            const std::vector<float> DelayedRight = BuildDelayedFilter(Filter.Right, Filter.DelayRightSamples);
-            LeftConvolvers[k].Load(DelayedLeft.data(), static_cast<uint32>(DelayedLeft.size()));
-            RightConvolvers[k].Load(DelayedRight.data(), static_cast<uint32>(DelayedRight.size()));
+            LeftTaps[k] = BuildDelayedFilter(Filter.Left, Filter.DelayLeftSamples);
+            RightTaps[k] = BuildDelayedFilter(Filter.Right, Filter.DelayRightSamples);
         }
+        Bank.Load(LeftTaps, RightTaps);
         fprintf(stderr, "[ramkolfxd] using synthetic spherical-head HRTF model @ %.0f Hz\n", SampleRate);
     }
     else
@@ -122,6 +123,8 @@ BinauralStage::BinauralStage(const SpeakerLayout& InLayout, HrtfSourceKind Kind,
             // dataset's own calibration.
             const float NormalizationGain = PeakTap > 1e-6f ? TargetPeakTap / PeakTap : 1.0f;
 
+            std::vector<std::vector<float>> LeftTaps(VirtualSpeakerCount);
+            std::vector<std::vector<float>> RightTaps(VirtualSpeakerCount);
             for (uint32 k = 0; k < VirtualSpeakerCount; ++k)
             {
                 for (float& Tap : Filters[k].Left)
@@ -133,13 +136,10 @@ BinauralStage::BinauralStage(const SpeakerLayout& InLayout, HrtfSourceKind Kind,
                     Tap *= NormalizationGain;
                 }
 
-                const std::vector<float> DelayedLeft =
-                    BuildDelayedFilter(Filters[k].Left, Filters[k].DelayLeftSamples);
-                const std::vector<float> DelayedRight =
-                    BuildDelayedFilter(Filters[k].Right, Filters[k].DelayRightSamples);
-                LeftConvolvers[k].Load(DelayedLeft.data(), static_cast<uint32>(DelayedLeft.size()));
-                RightConvolvers[k].Load(DelayedRight.data(), static_cast<uint32>(DelayedRight.size()));
+                LeftTaps[k] = BuildDelayedFilter(Filters[k].Left, Filters[k].DelayLeftSamples);
+                RightTaps[k] = BuildDelayedFilter(Filters[k].Right, Filters[k].DelayRightSamples);
             }
+            Bank.Load(LeftTaps, RightTaps);
             fprintf(stderr, "[ramkolfxd] loaded HRTF SOFA file '%s' (%d taps @ %.0f Hz, normalized x%.3f)\n",
                     SofaPath.c_str(), Hrtf.FilterLength(), SampleRate, NormalizationGain);
         }
@@ -285,11 +285,12 @@ void BinauralStage::RenderOriginalPath(const float* Input, float* Output, uint32
 
     std::fill_n(MixLeft.begin(), Frames, 0.0f);
     std::fill_n(MixRight.begin(), Frames, 0.0f);
+    const float* VirtualSpeakerInputs[VirtualSpeakerCount];
     for (uint32 k = 0; k < VirtualSpeakerCount; ++k)
     {
-        LeftConvolvers[k].ProcessAccumulate(VirtualSpeakerSignal[k].data(), MixLeft.data(), Frames);
-        RightConvolvers[k].ProcessAccumulate(VirtualSpeakerSignal[k].data(), MixRight.data(), Frames);
+        VirtualSpeakerInputs[k] = VirtualSpeakerSignal[k].data();
     }
+    Bank.ProcessAccumulate(VirtualSpeakerInputs, MixLeft.data(), MixRight.data(), Frames);
 
     for (uint32 FrameIndex = 0; FrameIndex < Frames; ++FrameIndex)
     {

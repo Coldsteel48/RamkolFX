@@ -9,6 +9,7 @@
 #include "ramkolfx/key_value_file.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 
 namespace ramkolfx
@@ -26,6 +27,10 @@ std::optional<KeyValueFile> KeyValueFile::Load(const std::string& Path)
     std::string Line;
     while (std::getline(File, Line))
     {
+        if (!Line.empty() && Line.back() == '\r')
+        {
+            Line.pop_back(); // CRLF file (edited on Windows or by a tool that adds them)
+        }
         const size_t Eq = Line.find('=');
         if (Eq == std::string::npos)
         {
@@ -73,7 +78,10 @@ float KeyValueFile::GetFloat(const std::string& Key, float Default) const
     }
     try
     {
-        return std::stof(It->second);
+        // stof accepts "nan" and "inf"; a non-finite value read from a
+        // config file would poison the DSP's filter state, so fall back.
+        const float Value = std::stof(It->second);
+        return std::isfinite(Value) ? Value : Default;
     }
     catch (...)
     {

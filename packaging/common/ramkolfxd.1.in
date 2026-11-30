@@ -45,8 +45,10 @@ Load this
 file as the HRTF, ignoring the saved choice.
 .TP
 .B RAMKOLFX_MODEL_DIR
-Directory holding the Auto\-detect model
-.RI ( audio_classifier.onnx ),
+Directory holding the Auto\-detect models
+.RI ( audio_classifier.onnx ,
+.IR audio_classifier_balanced.onnx ,
+.IR audio_classifier_accurate.onnx ),
 instead of
 .IR @RAMKOLFX_MODEL_DATA_DIR@ .
 .TP
@@ -75,7 +77,7 @@ HRTF files; they appear in the HRTF list next to the bundled ones.
 The bundled HRTFs.
 .TP
 .I @RAMKOLFX_MODEL_DATA_DIR@/
-The bundled Auto\-detect model.
+The bundled Auto\-detect models.
 .TP
 .I $XDG_RUNTIME_DIR/ramkolfx/control.sock
 The control socket.

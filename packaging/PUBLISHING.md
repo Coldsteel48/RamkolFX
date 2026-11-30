@@ -70,3 +70,35 @@ options the spec now passes.)
 
 COPR runs [`.copr/Makefile`](../.copr/Makefile) to download the spec's
 sources and make the SRPM, then builds that offline for each chroot.
+
+## The Accurate model (manual, once per model release)
+
+Auto-detect's Accurate model (`audio_classifier_accurate.onnx`, 278 MB) is
+too big for the repository, so it is a release asset with its own tag,
+`models-<N>`, independent of RamkolFX versions. CI doesn't build or
+publish it. To release it:
+
+1. Export it (see `data/models/README.md`) and check its SHA-256 matches
+   the one in `tools/model/fetch_accurate_model.sh` and
+   `packaging/arch-model-accurate/PKGBUILD`. Change both for a new model,
+   and bump `N` in both URLs and `pkgver`.
+2. Upload it:
+
+   ```sh
+   gh release create models-1 data/models/audio_classifier_accurate.onnx \
+       --title "Auto-detect models 1" --notes "Accurate model (EfficientAT mn40_as, MIT)" --latest=false
+   ```
+
+3. Publish the AUR package `ramkolfx-model-accurate` from
+   `packaging/arch-model-accurate/` (a separate AUR repository):
+
+   ```sh
+   git clone ssh://aur@aur.archlinux.org/ramkolfx-model-accurate.git /tmp/aur-model
+   cp packaging/arch-model-accurate/PKGBUILD /tmp/aur-model/
+   cd /tmp/aur-model && makepkg --printsrcinfo > .SRCINFO && makepkg -si
+   git add PKGBUILD .SRCINFO && git commit -m "ramkolfx-model-accurate 1" && git push
+   ```
+
+Other distributions don't package it yet; their users run
+`tools/model/fetch_accurate_model.sh` or copy the file into
+`/usr/share/ramkolfx/models` by hand.

@@ -30,7 +30,7 @@ HrtfFilter LookUpFarFieldFilter(HrtfSourceKind Kind, const HrtfLoader* Source, f
     return Source->GetFilter(AzimuthDegrees, 0.0f);
 }
 
-std::shared_ptr<BinauralVoiceFilter> BuildVoiceFilter(HrtfSourceKind Kind, const HrtfLoader* Source,
+std::unique_ptr<BinauralVoiceFilter> BuildVoiceFilter(HrtfSourceKind Kind, const HrtfLoader* Source,
                                                        float NormalizationGain, float AzimuthDegrees,
                                                        float DistanceMeters, float SampleRate)
 {
@@ -45,7 +45,7 @@ std::shared_ptr<BinauralVoiceFilter> BuildVoiceFilter(HrtfSourceKind Kind, const
     }
 
     const HrtfFilter Combined = ApplyNearFieldCorrection(FarField, AzimuthDegrees, DistanceMeters, SampleRate);
-    return std::make_shared<BinauralVoiceFilter>(Combined);
+    return std::make_unique<BinauralVoiceFilter>(Combined);
 }
 
 } // namespace
@@ -54,19 +54,23 @@ BinauralVoiceFilter::BinauralVoiceFilter(const HrtfFilter& Filter)
 {
     const std::vector<float> DelayedLeft = BuildDelayedHrtfFilter(Filter.Left, Filter.DelayLeftSamples);
     const std::vector<float> DelayedRight = BuildDelayedHrtfFilter(Filter.Right, Filter.DelayRightSamples);
-    LeftConvolver.Load(DelayedLeft.data(), static_cast<uint32>(DelayedLeft.size()));
-    RightConvolver.Load(DelayedRight.data(), static_cast<uint32>(DelayedRight.size()));
+    Bank.Load({DelayedLeft}, {DelayedRight});
 
     ScratchLeft.assign(MaxProcessFrames, 0.0f);
     ScratchRight.assign(MaxProcessFrames, 0.0f);
+}
+
+void BinauralVoiceFilter::InheritState(const BinauralVoiceFilter& Previous)
+{
+    Bank.InheritInputStream(Previous.Bank);
 }
 
 void BinauralVoiceFilter::Process(const float* MonoInput, float* StereoOutput, uint32 Frames)
 {
     std::fill_n(ScratchLeft.begin(), Frames, 0.0f);
     std::fill_n(ScratchRight.begin(), Frames, 0.0f);
-    LeftConvolver.ProcessAccumulate(MonoInput, ScratchLeft.data(), Frames);
-    RightConvolver.ProcessAccumulate(MonoInput, ScratchRight.data(), Frames);
+    const float* Inputs[1] = {MonoInput};
+    Bank.ProcessAccumulate(Inputs, ScratchLeft.data(), ScratchRight.data(), Frames);
     for (uint32 FrameIndex = 0; FrameIndex < Frames; ++FrameIndex)
     {
         StereoOutput[FrameIndex * 2 + 0] = ScratchLeft[FrameIndex];

@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -34,22 +35,28 @@ namespace ramkolfx
 
 struct ClassifierModelPaths
 {
-    std::string Model;    // fp32, for the CPU and GPUs
+    std::string Model;    // fp32, for the CPU and GPUs; "" = not shipped
     std::string NpuModel; // static-shape int8; optional (NPUs then get Model)
 };
 
-// <model dir>/audio_classifier.onnx and audio_classifier.int8.onnx. The
-// directory is RAMKOLFX_MODEL_DIR from the environment if set, else the
-// build's configured one.
-ClassifierModelPaths DefaultClassifierModelPaths();
+// One entry per AutoDetectModel.
+using ClassifierModelSet = std::array<ClassifierModelPaths, static_cast<size_t>(AutoDetectModel::Count)>;
 
-// The backend ContentDetector runs on. Probe only looks for files. Load
-// picks the execution provider for the device policy (Auto: an NPU, else
-// the CPU; GPU only when asked), keeps an accelerator only if it agrees
-// with the CPU and beats it on a test signal, and otherwise runs on the
-// CPU. Sessions run single-threaded on the caller, without spin-waiting
-// or a memory arena.
-ClassifierBackend MakeOnnxClassifierBackend(ClassifierModelPaths Paths);
+// A model's files in the model directory: audio_classifier.onnx (Fast),
+// audio_classifier_balanced.onnx, audio_classifier_accurate.onnx, each
+// with an optional .int8.onnx beside it for NPUs. The directory is
+// RAMKOLFX_MODEL_DIR from the environment if set, else the build's
+// configured one.
+ClassifierModelPaths DefaultClassifierModelPaths(AutoDetectModel Model = AutoDetectModel::Fast);
+ClassifierModelSet DefaultClassifierModelSet();
+
+// The backend ContentDetector runs on. Probe and InstalledModels only
+// look for files. Load picks the execution provider for the device policy
+// (Auto: an NPU, else the CPU; GPU only when asked), keeps an accelerator
+// only if it agrees with the CPU and beats it on a test signal, and
+// otherwise runs on the CPU. Sessions run single-threaded on the caller,
+// without spin-waiting or a memory arena.
+ClassifierBackend MakeOnnxClassifierBackend(ClassifierModelSet Models);
 
 // Loads one model on one specific execution provider, skipping device
 // policy and validation - for tools and tests. Provider: "cpu", "cuda",

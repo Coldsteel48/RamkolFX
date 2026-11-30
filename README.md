@@ -186,14 +186,18 @@ see [docs/playback-priority-plan.md](docs/playback-priority-plan.md).
   ::gentoo has no ONNX Runtime. Without it, Auto-detect shows as
   unavailable and nothing else changes. RamkolFX loads ONNX Runtime at run
   time, so it doesn't need it to build.
-- **Model:** EfficientAT `mn10_as` (MIT, see
-  [data/models/README.md](data/models/README.md)).
-- **Cost:** about 14 ms of CPU per 5 s window. It's capped at 1% of a
-  core, runs at the lowest scheduling priority, and does nothing when no
-  Auto binding is in effect.
+- **Models:** three sizes of EfficientAT (MIT), picked in the GUI's
+  Auto-detect card: Fast (`mn10_as`, the default), Balanced (`mn20_as`)
+  and Accurate (`mn40_as`, a separate ~280 MB download, best on a GPU).
+  A model too slow for this machine gives way to a smaller one. See
+  [data/models/README.md](data/models/README.md).
+- **Cost:** about 14 ms of CPU per 5 s window with Fast, 26 ms with
+  Balanced, 70 ms with Accurate (on a fast desktop CPU). It's capped at 1%
+  of a core, runs at the lowest scheduling priority, and does nothing when
+  no Auto binding is in effect.
 - **Limit:** speech/music/film detection is solid; genre picks are right
-  about 3 times in 4 on a test set of well-known songs, but Pop and Blues
-  are often wrong.
+  about 3 times in 4 on a test set of well-known songs (a little better
+  with Accurate), but Pop and Blues are often wrong.
 
 Virtual speaker positions are live-repositionable both at the API level
 (`SetSpeakerAzimuth`/`GetSpeakerAzimuth`, lock-free) and over the control
@@ -309,8 +313,9 @@ touching the rest of the pipeline.
 6. ~~Parametric EQ: 10-band graphic EQ + psychoacoustic bass enhancer, both live-adjustable from the GUI's Equalizer & Bass tab~~
 7. ~~Named EQ presets with per-device and per-app auto-switching~~
 8. ONNX-based automatic EQ preset selection / genre auto-detect: Auto-detect
-   bindings and game detection landed (experimental), and a test set
-   with a scorer measures them. Next: a better genre model (see
+   bindings and game detection landed (experimental), a test set with a
+   scorer measures them, and three model sizes can be chosen from. Next:
+   a better genre model (see
    [docs/content-detect-plan.md](docs/content-detect-plan.md#phases))
 9. GUI polish aimed at non-audio-engineer users — two-tab layout
    (Spatial Audio & Speakers / Equalizer & Bass) and the preset cards have

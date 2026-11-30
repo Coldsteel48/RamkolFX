@@ -9,7 +9,10 @@
 #include "ramkolfx/protocol.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -445,6 +448,13 @@ std::optional<Command> DecodeCommand(Opcode InOpcode, const uint8* Payload, uint
         }
         OutCommand.PriorityValue = static_cast<PlaybackPriority>(Payload[0]);
         return OutCommand;
+    case Opcode::SetAutoDetectModel:
+        if (PayloadLength < 1 || Payload[0] >= static_cast<uint8>(AutoDetectModel::Count))
+        {
+            return std::nullopt;
+        }
+        OutCommand.ModelValue = static_cast<AutoDetectModel>(Payload[0]);
+        return OutCommand;
     case Opcode::GetChannelLevels:
         return OutCommand;
     default:
@@ -590,6 +600,22 @@ std::optional<Status> DecodeStatusResponse(const uint8* Payload, uint16 PayloadL
         OutStatus.WaitingApps.push_back(std::move(App));
     }
     OutStatus.bHasContest = true;
+
+    // Model: [chosen:1][running:1][installed bits:1]. Absent from an older
+    // daemon; a partial block is malformed.
+    if (Offset == PayloadLength)
+    {
+        return OutStatus;
+    }
+    if (Offset + 3 > PayloadLength)
+    {
+        return std::nullopt;
+    }
+    OutStatus.bHasAutoDetectModel = true;
+    OutStatus.ChosenModel = static_cast<AutoDetectModel>(Payload[Offset]);
+    OutStatus.RunningModel = static_cast<AutoDetectModel>(Payload[Offset + 1]);
+    OutStatus.AutoDetectModelsInstalled = Payload[Offset + 2];
+    Offset += 3;
     return OutStatus;
 }
 
@@ -804,6 +830,9 @@ std::vector<uint8> EncodeStatusResponse(const Status& InStatus)
     {
         AppendString(Payload, InStatus.WaitingApps[i]);
     }
+    Payload.push_back(static_cast<uint8>(InStatus.ChosenModel));
+    Payload.push_back(static_cast<uint8>(InStatus.RunningModel));
+    Payload.push_back(InStatus.AutoDetectModelsInstalled);
 
     std::vector<uint8> Out;
     Out.reserve(HeaderSize + Payload.size());
@@ -1152,6 +1181,14 @@ std::vector<uint8> EncodeSetAutoDetectDeviceRequest(InferenceDevice Device)
     return Out;
 }
 
+std::vector<uint8> EncodeSetAutoDetectModelRequest(AutoDetectModel Model)
+{
+    std::vector<uint8> Out;
+    AppendHeader(Out, Opcode::SetAutoDetectModel, 1);
+    Out.push_back(static_cast<uint8>(Model));
+    return Out;
+}
+
 std::vector<uint8> EncodeSetAutoDetectTimingRequest(const AutoDetectTiming& Timing)
 {
     std::vector<uint8> Out;
@@ -1188,16 +1225,57 @@ std::vector<uint8> EncodeGetChannelLevelsRequest()
     return Out;
 }
 
+namespace
+{
+// Creates Dir if it's missing and makes sure it's a real directory owned by
+// this user that nobody else can enter. /tmp is shared and the fallback
+// name below is predictable, so another user could have created it first
+// (or planted a symlink) to sit in the middle of the control socket.
+bool EnsurePrivateDirectory(const std::string& Dir)
+{
+    if (mkdir(Dir.c_str(), 0700) != 0 && errno != EEXIST)
+    {
+        return false;
+    }
+    struct stat Info;
+    if (lstat(Dir.c_str(), &Info) != 0 || !S_ISDIR(Info.st_mode) || Info.st_uid != getuid())
+    {
+        return false;
+    }
+    if ((Info.st_mode & 077) != 0 && chmod(Dir.c_str(), 0700) != 0)
+    {
+        return false;
+    }
+    return true;
+}
+} // namespace
+
 std::string DefaultControlSocketPath()
 {
-    if (const char* RuntimeDir = std::getenv("XDG_RUNTIME_DIR"))
+    std::string Dir;
+    if (const char* RuntimeDir = std::getenv("XDG_RUNTIME_DIR"); RuntimeDir && *RuntimeDir)
     {
-        std::string Dir = std::string(RuntimeDir) + "/ramkolfx";
-        mkdir(Dir.c_str(), 0700);
-        return Dir + "/control.sock";
+        Dir = std::string(RuntimeDir) + "/ramkolfx";
     }
-    std::string Dir = "/tmp/ramkolfx-" + std::to_string(getuid());
-    mkdir(Dir.c_str(), 0700);
+    else
+    {
+        Dir = "/tmp/ramkolfx-" + std::to_string(getuid());
+    }
+    if (!EnsurePrivateDirectory(Dir))
+    {
+        // Fail closed: an empty path makes the daemon's bind and the GUI's
+        // connect fail with a clear error, instead of using a directory
+        // someone else controls.
+        static std::atomic<bool> bWarned{false}; // the GUI asks again on every reconnect attempt
+        if (!bWarned.exchange(true))
+        {
+            fprintf(stderr,
+                    "[ramkolfx] %s isn't a private directory owned by this user - refusing to use it for the "
+                    "control socket\n",
+                    Dir.c_str());
+        }
+        return std::string();
+    }
     return Dir + "/control.sock";
 }
 
@@ -1289,6 +1367,12 @@ namespace
 constexpr std::array<const char*, static_cast<size_t>(InferenceDevice::Count)> InferenceDeviceKeys{
     "auto", "cpu", "gpu", "npu"};
 
+// Indexed by AutoDetectModel.
+constexpr std::array<const char*, static_cast<size_t>(AutoDetectModel::Count)> AutoDetectModelKeys{
+    "fast", "balanced", "accurate"};
+constexpr std::array<const char*, static_cast<size_t>(AutoDetectModel::Count)> AutoDetectModelLabels{
+    "Fast", "Balanced", "Accurate"};
+
 // Indexed by PlaybackPriority.
 constexpr std::array<const char*, static_cast<size_t>(PlaybackPriority::Count)> PlaybackPriorityKeys{
     "game", "music", "latest"};
@@ -1314,6 +1398,30 @@ std::optional<InferenceDevice> InferenceDeviceFromKey(const std::string& Key)
         if (Key == InferenceDeviceKeys[i])
         {
             return static_cast<InferenceDevice>(i);
+        }
+    }
+    return std::nullopt;
+}
+
+const char* AutoDetectModelLabel(AutoDetectModel Model)
+{
+    const size_t Index = static_cast<size_t>(Model);
+    return Index < AutoDetectModelLabels.size() ? AutoDetectModelLabels[Index] : nullptr;
+}
+
+const char* AutoDetectModelKey(AutoDetectModel Model)
+{
+    const size_t Index = static_cast<size_t>(Model);
+    return Index < AutoDetectModelKeys.size() ? AutoDetectModelKeys[Index] : nullptr;
+}
+
+std::optional<AutoDetectModel> AutoDetectModelFromKey(const std::string& Key)
+{
+    for (size_t i = 0; i < AutoDetectModelKeys.size(); ++i)
+    {
+        if (Key == AutoDetectModelKeys[i])
+        {
+            return static_cast<AutoDetectModel>(i);
         }
     }
     return std::nullopt;
